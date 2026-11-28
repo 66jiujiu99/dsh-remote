@@ -25,6 +25,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
   normalizeProxy,
+  splitProxyAddress,
   isNetworkProxy,
   ipv6ToBuffer,
   encodeSocks5Address,
@@ -348,6 +349,41 @@ test('normalizeProxy: type is case-insensitive and host is trimmed', () => {
   assert.equal(p.host, '127.0.0.1')
   assert.equal(p.username, 'u')
   assert.equal(p.password, 'p')
+})
+
+// Regression: the settings page accepts what a proxy client shows you, and
+// people paste the whole URL. Feeding that to net.connect() resolves the
+// literal "http://127.0.0.1" as a DNS name and fails with
+// `getaddrinfo ENOTFOUND http://127.0.0.1` — which reads like "host not found"
+// rather than "that box holds a URL". Cleaned at the parser, every consumer
+// (native pool, ProxyCommand bridge, probe) gets a dialable host.
+test('normalizeProxy: a URL pasted into the host box is reduced to host + port', () => {
+  const http = normalizeProxy({ type: 'http', host: 'http://127.0.0.1', port: 7897 })
+  assert.deepEqual({ host: http.host, port: http.port }, { host: '127.0.0.1', port: 7897 })
+
+  const withPort = normalizeProxy({ type: 'socks5', host: 'socks5://127.0.0.1:7898' })
+  assert.deepEqual({ host: withPort.host, port: withPort.port }, { host: '127.0.0.1', port: 7898 })
+  assert.equal(withPort.type, 'socks5', 'the scheme must not change the configured type')
+
+  // Port typed INSIDE the address wins over the separate port box (7897 is the
+  // box default people leave alone), while the box wins when the address has none.
+  assert.equal(normalizeProxy({ type: 'http', host: 'http://127.0.0.1:7899', port: 7897 }).port, 7899)
+  assert.equal(normalizeProxy({ type: 'http', host: '127.0.0.1', port: 7897 }).port, 7897)
+
+  // Trailing slash / path / credentials must not survive either.
+  const messy = normalizeProxy({ type: 'http', host: 'HTTP://user:secret@10.0.0.1:8081/proxy?x=1' })
+  assert.deepEqual({ host: messy.host, port: messy.port }, { host: '10.0.0.1', port: 8081 })
+
+  // A bare scheme with no host is still "no proxy", never a dial to ''.
+  assert.equal(normalizeProxy({ type: 'http', host: 'http://' }), null)
+})
+
+test('splitProxyAddress: brackets, IPv6 literals and the port fallback', () => {
+  assert.deepEqual(splitProxyAddress('[::1]:7897', 0, 1080), { host: '::1', port: 7897 })
+  assert.deepEqual(splitProxyAddress('::1', 0, 1080), { host: '::1', port: 1080 }, 'a bare IPv6 literal must not be split at its colons')
+  assert.deepEqual(splitProxyAddress('127.0.0.1', 0, 8080), { host: '127.0.0.1', port: 8080 })
+  assert.deepEqual(splitProxyAddress('proxy.local:3128', 7897, 8080), { host: 'proxy.local', port: 3128 })
+  assert.deepEqual(splitProxyAddress('  ', 0, 8080), { host: '', port: 8080 })
 })
 
 test('isNetworkProxy: only socks5 and http are network proxies', () => {
