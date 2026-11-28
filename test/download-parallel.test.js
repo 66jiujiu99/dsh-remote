@@ -19,7 +19,11 @@ import { createFsRoutes } from '../lib/routes-fs.js'
 import { buildSftpSurface } from '../lib/sftp-surface.js'
 import { connectionRoute } from '../lib/http-transport.js'
 
-const CHUNK = 512 * 1024
+// Must track DOWNLOAD_CHUNK in lib/routes-fs.js: it is the block size the window
+// asks the server for, so every offset assertion below is expressed in it.
+// (128 KiB, not 512: measured 5.22 vs 1.81 MB/s on the 224 ms proxy chain,
+// because a block above ssh2's max-read-length becomes several serial sub-reads.)
+const CHUNK = 128 * 1024
 
 // Content depends only on the ABSOLUTE offset, so a chunk read at the wrong
 // offset — or a short read joined at the wrong place — shows up as a byte
