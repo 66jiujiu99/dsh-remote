@@ -36,6 +36,21 @@ After installation or an upgrade, restart DSH Web and refresh the page. Check au
 
 <img src="https://raw.githubusercontent.com/flymysql/dsh-remote/main/docs/shots/workspace-picker-browse.png" alt="Remote folder picker with fixed path and confirmation controls and a large directory list" width="720"/>
 
+### Hosts reachable only through a proxy
+
+Some hosts only answer through a local proxy (Clash/mihomo's mixed port, a corporate HTTP proxy). Before this, the only workaround was a TUN device capturing every socket on the machine; now the connection type is a per-machine setting:
+
+- **SOCKS5 proxy** / **HTTP proxy**: put the **proxy itself** in host/port (for example `127.0.0.1:7897`); username/password are optional. The plugin performs the proxy handshake in-process and tunnels the SSH byte stream through it — no system-wide network changes, no effect on other programs.
+- **SSH jump host**: unchanged (`type=ssh`, the default); a jump host can itself carry a network proxy.
+
+Both transport backends support it: native dials the proxy directly, openssh uses `ProxyCommand` with the bundled bridge script. When connecting from the agent, pass `proxyType` / `proxyHost` / `proxyPort` (optionally `proxyUsername` / `proxyPassword`):
+
+```text
+rw_connect(host="10.0.0.8", username="dev", proxyType="socks5", proxyHost="127.0.0.1", proxyPort=7897)
+```
+
+The proxy password lives in the machine record (OS secure store or a 0600 file) and never appears on a command line or in a process list.
+
 ## Local workspaces too
 
 Open a normal local project and choose **IDE mode** or **Workspace files** to use the same file tree, highlighted editor, recursive search, Git diffs and local terminal. No SSH setup is required. Agents keep using the host’s native file and command tools; local and remote projects can run in parallel.

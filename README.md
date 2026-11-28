@@ -36,6 +36,21 @@ dsh plugin --profile web add dsh-remote
 
 <img src="https://raw.githubusercontent.com/flymysql/dsh-remote/main/docs/shots/workspace-picker-browse.png" alt="选择远程目录：固定路径与确认栏，目录列表占据弹窗主要区域" width="720"/>
 
+### 只能通过代理访问的服务器
+
+有些服务器只有经本机代理（Clash/mihomo 的混合端口、公司 HTTP 代理）才连得上。以前只能开 TUN 虚拟网卡接管整机流量；现在每台机器的连接方式可以直接选代理：
+
+- **SOCKS5 代理** / **HTTP 代理**：主机和端口填**代理本身**（例如 `127.0.0.1:7897`），用户名密码可选。插件在进程内完成代理握手，再把 SSH 字节流送进去——不用改系统网络设置，也不影响其它程序。
+- **SSH 跳板机**：保持原来的跳板机行为（`type=ssh`，默认），跳板机自身还能再套一层网络代理。
+
+native 与 openssh 两种连接后端都支持：native 由插件直接拨代理，openssh 通过 `ProxyCommand` 调用插件内置的桥接脚本。让 Agent 连接时对应参数是 `proxyType` / `proxyHost` / `proxyPort`（可选 `proxyUsername` / `proxyPassword`）：
+
+```text
+rw_connect(host="10.0.0.8", username="dev", proxyType="socks5", proxyHost="127.0.0.1", proxyPort=7897)
+```
+
+代理密码保存在机器记录里（OS 安全存储或 0600 文件），不会出现在命令行或进程列表。
+
 ## 本地工作区也能用
 
 打开普通本地项目后，点击 **IDE 模式** 或 **工作区文件**，即可使用同一套文件树、高亮编辑、递归搜索、Git 差异与本地终端。无需配置 SSH；Agent 继续使用宿主原生文件和命令工具，多个本地、远程项目可并行工作。

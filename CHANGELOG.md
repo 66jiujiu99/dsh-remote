@@ -2,6 +2,12 @@
 
 All notable changes to **dsh-remote**.
 
+## 1.6.0 — 2026-11-28
+### 代理优先：SOCKS5 / HTTP 网络代理
+
+- **只能经代理访问的服务器不再需要 TUN 虚拟网卡**：机器配置的 `proxy` 字段此前只有「SSH 跳板机」一种含义。现在新增 `type`：`ssh`（默认，行为不变）、`socks5`、`http`。后两者由插件在进程内完成代理握手——native 后端把连好的 socket 交给 ssh2，openssh 后端通过 `-o ProxyCommand` 调用插件自带的 `lib/proxy-connect.js`（代理凭据经环境变量传递，不出现在命令行）。设置页「连接方式」可选类型；`rw_connect` 新增 `proxyType` / `proxyHost` / `proxyPort` / `proxyUsername` / `proxyPassword`。
+- 兼容：旧机器记录没有 `type`，一律按跳板机处理；`~/.ssh/config` 的 ProxyJump 与显式网络代理可以并存，显式网络代理优先，跳板机自身也还能再套一层网络代理。
+
 ## 1.5.0 — 2026-11-25
 ### 链路自愈、浏览器下载与性能修复
 
