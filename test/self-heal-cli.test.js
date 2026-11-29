@@ -43,7 +43,7 @@ function makeBrokenInstall() {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-remote-cli-'))
   const pkgDir = path.join(dir, 'node_modules', 'dsh-remote')
   mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
-  for (const file of ['self-heal.js', 'update.js', 'index.js', 'main.js']) {
+  for (const file of ['self-heal.js', 'update.js', 'update-source.js', 'index.js', 'main.js']) {
     copyFileSync(path.join(root, 'lib', file), path.join(pkgDir, 'lib', file))
   }
   writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-remote', version: '0.2.0', main: 'lib/index.js' }))
@@ -70,6 +70,11 @@ test('node lib/self-heal.js repairs a broken install without importing the broke
       'lib/index.js': readFileSync(path.join(root, 'lib', 'index.js')),
       'lib/main.js': "export const name = 'dsh-remote'\nexport { answer } from './helper.js'\n// " + 'y'.repeat(120) + '\n',
       'lib/helper.js': 'export const answer = 42\n',
+      // 真实归档会带上 lib/ 下所有运行时文件；新版 applyUpdate 会清理"新归档
+      // 不再包含"的旧文件，夹具若漏掉它们就会把自己的 self-heal.js 删掉。
+      'lib/self-heal.js': readFileSync(path.join(root, 'lib', 'self-heal.js')),
+      'lib/update.js': readFileSync(path.join(root, 'lib', 'update.js')),
+      'lib/update-source.js': readFileSync(path.join(root, 'lib', 'update-source.js')),
       'package.json': JSON.stringify({ name: 'dsh-remote', version: '0.2.0', main: 'lib/index.js' }),
     })
     const tarballPath = path.join(dir, 'repair.tgz')

@@ -80,6 +80,10 @@ function makeHalfUpdatedInstall() {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-remote-heal-'))
   const pkgDir = path.join(dir, 'node_modules', 'dsh-remote')
   mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
+  // 自更新来源从 profile 的 dependencies 推断（lib/update-source.js）：
+  // 夹具必须像真实安装一样带一份 profile manifest，否则来源判不出来会
+  // fail-closed（那是正确行为，但会让"修复"用例失去意义）。
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'desktop', dependencies: { 'dsh-remote': '0.2.0' } }))
   writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: 'dsh-remote', version: '0.2.0' }))
   // main.js statically imports ./helper.js — which is MISSING. Importing it
   // fails with ERR_MODULE_NOT_FOUND exactly like web-attach.js → posix-shell.cjs.
@@ -89,13 +93,24 @@ function makeHalfUpdatedInstall() {
 
 const HELPER_SOURCE = "export const answer = 42\n// " + 'x'.repeat(120) + '\n'
 
+/**
+ * 真实归档会带上 lib/ 下所有运行时文件。新版 applyUpdate 会清理"新归档不再
+ * 包含"的旧文件，夹具若漏掉 self-heal.js / update.js / update-source.js，
+ * 修复过程会把自己的入口依赖删掉（测试自相矛盾）。
+ */
+function shippedLib(files) {
+  const libDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib')
+  for (const file of ['self-heal.js', 'update.js', 'update-source.js']) files['lib/' + file] = readFileSync(path.join(libDir, file))
+  return files
+}
+
 function goodTarball() {
-  return makeTarball({
+  return makeTarball(shippedLib({
     'lib/main.js': "export { answer } from './helper.js'\n// " + 'y'.repeat(120) + '\n',
     'lib/helper.js': HELPER_SOURCE,
     'lib/index.js': '// entry\n' + 'z'.repeat(120) + '\n', // clears the >=100B sanity gate
     'package.json': JSON.stringify({ name: 'dsh-remote', version: '0.2.0' }),
-  })
+  }))
 }
 
 /** import() a fixture file with a cache-busting query so retries truly re-read disk. */
@@ -137,6 +152,9 @@ test('a half-updated install heals itself: re-lays the tarball, then imports cle
   let logs = 0
   const res = await importWithSelfHeal(importFresh(path.join(pkgDir, 'lib', 'main.js')), {
     dir: pkgDir,
+    // 夹具没有 profile 安装上下文（临时目录），显式声明来源；生产环境由
+    // profile 的 dependencies['dsh-remote'] 推断，见 lib/update-source.js。
+    source: { kind: 'npm' },
     fetchImpl: tarballFetch(goodTarball()),
     log: () => { logs++ },
   })
@@ -152,15 +170,15 @@ test('a half-updated install heals itself: re-lays the tarball, then imports cle
 
 test('the old lib/index.js entry repairs a half-applied tree on the same URL', async () => {
   const pkgDir = makeHalfUpdatedInstall()
-  for (const file of ['self-heal.js', 'update.js', 'index.js']) {
+  for (const file of ['self-heal.js', 'update.js', 'update-source.js', 'index.js']) {
     copyFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', file), path.join(pkgDir, 'lib', file))
   }
-  const tarball = makeTarball({
+  const tarball = makeTarball(shippedLib({
     'lib/index.js': readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'index.js')),
     'lib/main.js': "export const name = 'dsh-remote'\nexport { answer } from './helper.js'\n// " + 'y'.repeat(120) + '\n',
     'lib/helper.js': HELPER_SOURCE,
     'package.json': JSON.stringify({ name: 'dsh-remote', version: '0.2.0' }),
-  })
+  }))
   const realFetch = globalThis.fetch
   globalThis.fetch = tarballFetch(tarball)
   try {
@@ -185,6 +203,7 @@ test('self-heal bypasses an updater already cached from the previous version', a
   assert.deepEqual((await oldUpdater.applyUpdate()).changed, [])
   const repoLib = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'lib')
   copyFileSync(path.join(repoLib, 'update.js'), updateFile)
+  copyFileSync(path.join(repoLib, 'update-source.js'), path.join(pkgDir, 'lib', 'update-source.js'))
   copyFileSync(path.join(repoLib, 'self-heal.js'), path.join(pkgDir, 'lib', 'self-heal.js'))
   const { importWithSelfHeal: heal } = await import(pathToFileURL(path.join(pkgDir, 'lib', 'self-heal.js')).href + '?fresh-self-heal=' + Date.now())
   assert.equal(existsSync(path.join(pkgDir, 'lib', 'helper.js')), false, 'helper must start missing')
@@ -231,15 +250,15 @@ test('a missing EXTERNAL package never triggers a repair download', async () => 
 
 test('when the re-laid tree STILL lacks the file, the combined error tells the user to reinstall', async () => {
   const pkgDir = makeHalfUpdatedInstall()
-  const useless = makeTarball({
+  const useless = makeTarball(shippedLib({
     'lib/main.js': "export { answer } from './helper.js'\n// " + 'y'.repeat(120) + '\n',
     // helper.js is STILL absent — repair cannot conjure what the release lacks
     'lib/index.js': '// entry\n' + 'z'.repeat(120) + '\n',
     'package.json': JSON.stringify({ name: 'dsh-remote', version: '0.2.0' }),
-  })
+  }))
   await assert.rejects(
     () => importWithSelfHeal(importFresh(path.join(pkgDir, 'lib', 'main.js')), {
-      dir: pkgDir, fetchImpl: tarballFetch(useless), log: () => {},
+      dir: pkgDir, source: { kind: 'npm' }, fetchImpl: tarballFetch(useless), log: () => {},
     }),
     (err) => {
       assert.match(err.message, /re-laid from npm but loading still fails/)
@@ -256,7 +275,7 @@ test('a failed DOWNLOAD surfaces both causes and keeps the reinstall advice', as
   const deadFetch = async () => { throw new Error('offline') }
   await assert.rejects(
     () => importWithSelfHeal(importFresh(path.join(pkgDir, 'lib', 'main.js')), {
-      dir: pkgDir, fetchImpl: deadFetch, log: () => {},
+      dir: pkgDir, source: { kind: 'npm' }, fetchImpl: deadFetch, log: () => {},
     }),
     (err) => {
       assert.match(err.message, /automatic startup repair FAILED/)

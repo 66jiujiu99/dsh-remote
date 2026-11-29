@@ -10,7 +10,7 @@ test('mode route persists before notifying the live updater; status polling neve
   const dir = path.join(root, 'node_modules/dsh-remote')
   mkdirSync(path.join(dir, 'lib'), { recursive: true })
   writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', version: '1.0.1' }))
-  for (const name of ['update.js', 'routes-update.js']) copyFileSync(new URL('../lib/' + name, import.meta.url), path.join(dir, 'lib', name))
+  for (const name of ['update.js', 'update-source.js', 'routes-update.js']) copyFileSync(new URL('../lib/' + name, import.meta.url), path.join(dir, 'lib', name))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const { createUpdateRoutes } = await import(pathToFileURL(path.join(dir, 'lib/routes-update.js')))
   let notified = [], answered = false
