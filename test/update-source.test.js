@@ -19,11 +19,14 @@ import {
   fetchGithubLatest,
   findProfileManifest,
   githubCommitUrl,
+  githubInfoRefsUrl,
   githubRawPackageUrl,
   githubTarballUrl,
   gtVersion,
   isNpmRange,
   parseInstallSpec,
+  parseRefAdvertisement,
+  resolveRefFromAdvertisement,
   resolveUpdateSource,
 } from '../lib/update-source.js'
 import { applyUpdate, fetchLatestVersion, isInstalledCopy, selfDir } from '../lib/update.js'
@@ -67,16 +70,51 @@ function makeTarball(files, root = 'package') {
 const NEW_INDEX = '// NEW INDEX\n' + 'x'.repeat(180) + '\n'
 const NEW_CLIENT = '// NEW CLIENT\n' + 'y'.repeat(180) + '\n'
 
-/** 一个 fork 归档 + 对应的 GitHub 假响应（api 提交 → raw package.json → codeload）。 */
-function githubFetch({ version = '1.6.3-fork.1', commit = SHA, name = 'dsh-remote', tarball, commitStatus = 200, rawStatus = 200 } = {}) {
+// ── git smart HTTP 引用广告（pkt-line）夹具 ───────────────────────────────
+//
+// 为什么要有这些夹具：分支/标签解析走 `info/refs?service=git-upload-pack`
+// （免认证、不消耗 API 配额），响应是 git 的 pkt-line 广告而不是 JSON。
+// 解析错了就会拿错 SHA 去下载（或干脆用不了），所以格式在这里逐项钉死。
+
+/** 一帧 pkt-line：4 位十六进制长度（含这 4 字节）+ 数据。 */
+function pktLine(payload) {
+  const body = Buffer.from(payload, 'latin1')
+  return Buffer.concat([Buffer.from((body.length + 4).toString(16).padStart(4, '0'), 'latin1'), body])
+}
+const FLUSH_PKT = Buffer.from('0000', 'latin1')
+
+/**
+ * 真实形状的广告：`# service=git-upload-pack` 头 + flush + HEAD（首行带
+ * `\0` 分隔的能力列表与 symref）+ 引用行 + 结尾 flush。
+ * @param {{head?:string, symref?:string, refs?:object, peeled?:object}} [opts]
+ */
+function advertisementFor({ head = SHA, symref = 'main', refs = {}, peeled = {} } = {}) {
+  const parts = [pktLine('# service=git-upload-pack\n'), FLUSH_PKT]
+  parts.push(pktLine(`${head} HEAD\u0000multi_ack thin-pack side-band symref=HEAD:refs/heads/${symref}\n`))
+  for (const [name, oid] of Object.entries(refs)) parts.push(pktLine(`${oid} ${name}\n`))
+  for (const [name, oid] of Object.entries(peeled)) parts.push(pktLine(`${oid} ${name}^{}\n`))
+  parts.push(FLUSH_PKT)
+  return Buffer.concat(parts)
+}
+
+/** 一个 fork 归档 + 对应的 GitHub 假响应（info/refs 广告 → raw package.json → codeload）。 */
+function githubFetch({ version = '1.6.3-fork.1', commit = SHA, name = 'dsh-remote', tarball, commitStatus = 200, rawStatus = 200, infoRefsStatus = 200, advertisement } = {}) {
   const calls = []
   const archive = tarball || makeTarball({
     'lib/index.js': NEW_INDEX,
     'lib/client.js': NEW_CLIENT,
     'package.json': JSON.stringify({ name: 'dsh-remote', version }),
   }, `dsh-remote-${commit}`)
+  const advert = advertisement || advertisementFor({ head: commit, refs: { 'refs/heads/main': commit, 'refs/heads/feature/proxy': commit }, peeled: {} })
   const impl = async (url) => {
     calls.push(String(url))
+    if (String(url).includes('/info/refs')) {
+      return {
+        ok: infoRefsStatus >= 200 && infoRefsStatus < 300,
+        status: infoRefsStatus,
+        arrayBuffer: async () => advert,
+      }
+    }
     if (String(url).includes('api.github.com')) {
       return { ok: commitStatus >= 200 && commitStatus < 300, status: commitStatus, json: async () => ({ sha: commit }) }
     }
@@ -246,30 +284,105 @@ test('fetchGithubLatest pins the ref to an immutable commit and its version', as
   assert.deepEqual(fetchImpl.calls, [githubRawPackageUrl({ owner: '66jiujiu99', repo: 'dsh-remote' }, SHA)])
 })
 
-test('fetchGithubLatest resolves a branch or tag ref through the commit API', async () => {
-  for (const ref of ['main', 'feature/proxy', 'v1.6.3']) {
+// ── git 引用广告：pkt-line 解析 ──────────────────────────────────────────
+
+test('parseRefAdvertisement reads refs after the first flush and keeps HEAD + symref', () => {
+  const tagObject = 'b'.repeat(40)
+  const advertisement = advertisementFor({
+    head: SHA,
+    symref: 'main',
+    refs: { 'refs/heads/main': SHA, 'refs/tags/v1.6.3': tagObject },
+    peeled: { 'refs/tags/v1.6.3': 'c'.repeat(40) },
+  })
+  const parsed = parseRefAdvertisement(advertisement)
+  // 首个 flush 之后才是引用行：服务头不能被当成唯一内容。
+  assert.equal(parsed.head, SHA)
+  assert.equal(parsed.symref, 'refs/heads/main')
+  assert.equal(parsed.refs.get('refs/heads/main'), SHA)
+  assert.equal(parsed.refs.get('refs/tags/v1.6.3'), tagObject)
+  // 附注标签的剥离行单独存，供解析时优先使用。
+  assert.equal(parsed.peeled.get('refs/tags/v1.6.3'), 'c'.repeat(40))
+  // 首行 \0 后面的能力列表不能污染 refname。
+  assert.equal([...parsed.refs.keys()].some((name) => name.includes('\u0000')), false)
+})
+
+test('parseRefAdvertisement rejects empty, truncated and malformed advertisements', () => {
+  assert.throws(() => parseRefAdvertisement(Buffer.alloc(0)), /no refs/, '空响应不能当成"没有更新"')
+  assert.throws(() => parseRefAdvertisement(Buffer.concat([pktLine('# service=git-upload-pack\n'), FLUSH_PKT])), /no refs/)
+  assert.throws(() => parseRefAdvertisement(advertisementFor().subarray(0, 60)), /truncated|length/)
+  assert.throws(() => parseRefAdvertisement(Buffer.from('zzzz', 'latin1')), /invalid pkt-line/)
+  assert.throws(() => parseRefAdvertisement(Buffer.from('001a', 'latin1')), /truncated/)
+})
+
+test('resolveRefFromAdvertisement prefers heads, peels annotated tags and accepts full refs', () => {
+  const tagObject = 'b'.repeat(40)
+  const peeledCommit = 'c'.repeat(40)
+  const advertisement = parseRefAdvertisement(advertisementFor({
+    head: SHA,
+    symref: 'main',
+    refs: { 'refs/heads/main': SHA, 'refs/heads/release': 'd'.repeat(40), 'refs/tags/v2.0.0': 'e'.repeat(40), 'refs/tags/v1.6.3': tagObject },
+    peeled: { 'refs/tags/v1.6.3': peeledCommit },
+  }))
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, 'main'), { commit: SHA, matchedRef: 'refs/heads/main' })
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, 'release'), { commit: 'd'.repeat(40), matchedRef: 'refs/heads/release' })
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, 'refs/heads/main'), { commit: SHA, matchedRef: 'refs/heads/main' })
+  // 轻量标签：没有 ^{} 行，直接用标签指向的提交。
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, 'v2.0.0'), { commit: 'e'.repeat(40), matchedRef: 'refs/tags/v2.0.0' })
+  // 附注标签：用剥离后的提交，而不是标签对象 SHA。
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, 'v1.6.3'), { commit: peeledCommit, matchedRef: 'refs/tags/v1.6.3' })
+  // 空 ref：走 HEAD 的 symref。
+  assert.deepEqual(resolveRefFromAdvertisement(advertisement, ''), { commit: SHA, matchedRef: 'refs/heads/main' })
+  // 短 SHA：唯一前缀命中。
+  assert.equal(resolveRefFromAdvertisement(advertisement, SHA.slice(0, 8)).commit, SHA)
+  // 找不到/null 必须空手而归，不能猜一个提交。
+  assert.equal(resolveRefFromAdvertisement(advertisement, 'gone'), null)
+})
+
+// ── fork 探测：分支走 info/refs，API 只当兜底 ────────────────────────────
+
+test('fetchGithubLatest resolves a branch through the git ref advertisement, not the REST API', async () => {
+  for (const ref of ['main', 'feature/proxy']) {
     const fetchImpl = githubFetch()
     const result = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref }, fetchImpl, 100)
+    assert.equal(result.error, undefined)
     assert.equal(result.commit, SHA)
-    assert.equal(fetchImpl.calls[0], githubCommitUrl({ owner: 'o', repo: 'r', ref }))
-    assert.match(fetchImpl.calls[0], /\/commits\//)
+    assert.equal(result.commitSource, 'info-refs')
+    assert.equal(fetchImpl.calls[0], githubInfoRefsUrl({ owner: 'o', repo: 'r' }))
+    // 未认证 API 60 次/小时、共享出口实测 403：分支解析绝不能依赖它。
+    assert.ok(!fetchImpl.calls.some((url) => url.includes('api.github.com')), '分支解析不得消耗 GitHub API 配额')
   }
 })
 
-test('fetchGithubLatest asks for HEAD when the specifier carries no ref', async () => {
+test('fetchGithubLatest uses the default branch when the specifier carries no ref', async () => {
   const fetchImpl = githubFetch()
-  await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: '' }, fetchImpl, 100)
-  assert.match(fetchImpl.calls[0], /\/commits\/HEAD$/)
+  const result = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: '' }, fetchImpl, 100)
+  assert.equal(result.commit, SHA)
+  assert.equal(fetchImpl.calls[0], githubInfoRefsUrl({ owner: 'o', repo: 'r' }))
+  assert.ok(!fetchImpl.calls.some((url) => url.includes('api.github.com')))
+})
+
+test('fetchGithubLatest falls back to the REST API only when the advertisement is unusable', async () => {
+  const fetchImpl = githubFetch({ infoRefsStatus: 500 })
+  const result = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: 'main' }, fetchImpl, 100)
+  assert.equal(result.commit, SHA)
+  assert.equal(result.commitSource, 'api')
+  assert.equal(fetchImpl.calls[0], githubInfoRefsUrl({ owner: 'o', repo: 'r' }))
+  assert.equal(fetchImpl.calls[1], githubCommitUrl({ owner: 'o', repo: 'r', ref: 'main' }))
 })
 
 test('fetchGithubLatest fails closed on a missing ref, bad sha, or foreign package', async () => {
-  const notFound = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: 'gone' }, githubFetch({ commitStatus: 404 }), 100)
+  // 广告是权威的：里面没有这个引用就是 not-found，且不再用 API 猜（省配额）。
+  const missing = githubFetch({ advertisement: advertisementFor({ refs: { 'refs/heads/main': SHA } }) })
+  const notFound = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: 'gone' }, missing, 100)
   assert.equal(notFound.reason, 'not-found')
   assert.equal(notFound.failClosed, true)
+  assert.equal(missing.calls.length, 1, 'not-found 不该再消耗 API 配额')
 
-  const badSha = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: 'main' }, githubFetch({ commit: 'not-a-sha' }), 100)
-  assert.equal(badSha.reason, 'malformed')
-  assert.equal(badSha.failClosed, true)
+  // 广告不可用（HTTP 500）才回退；API 回执不是 SHA → 仍判失败（不会被当成版本）。
+  const badSha = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: 'main' }, githubFetch({ infoRefsStatus: 500, commit: 'not-a-sha' }), 100)
+  assert.equal(badSha.reason, 'http', '主路径失败原因优先展示')
+  assert.equal(badSha.apiReason, 'malformed', 'API 回退拿到非 SHA 回执必须被判畸形')
+  assert.match(badSha.error, /没有可用的提交 SHA/)
 
   const foreign = await fetchGithubLatest({ kind: 'github', owner: 'o', repo: 'r', ref: SHA }, githubFetch({ name: 'other-plugin' }), 100)
   assert.equal(foreign.reason, 'malformed')
@@ -327,6 +440,23 @@ test('fetchLatestVersion fails closed instead of falling back to npm', async () 
   assert.equal(unknown.failClosed, true)
   assert.equal(unknown.reason, 'unknown-source')
   assert.equal(requested, 1, 'fail-closed 分支不得联网')
+})
+
+test('an unusable branch lookup still fails closed: API fallback, then never npm', async () => {
+  const calls = []
+  const fetchImpl = async (url) => {
+    calls.push(String(url))
+    if (String(url).includes('/info/refs')) return { ok: false, status: 500 }
+    if (String(url).includes('api.github.com')) return { ok: false, status: 403, json: async () => ({}) }
+    if (String(url).includes('registry.npmjs.org')) return { ok: true, status: 200, json: async () => ({ version: '9.9.9' }) }
+    return { ok: false, status: 500 }
+  }
+  const result = await fetchLatestVersion(100, { fetchImpl, source: { kind: 'github', owner: 'o', repo: 'r', ref: 'main' } })
+  assert.equal(result.version, undefined)
+  assert.equal(result.failClosed, false, '可重试的传输/限流失败不是"来源判不出来"')
+  assert.match(result.error, /403/, 'API 回退的真实原因必须出现在状态里')
+  assert.ok(calls.some((url) => url.includes('/info/refs')), '主路径必须是 info/refs')
+  assert.ok(!calls.some((url) => url.includes('registry.npmjs.org')), 'info/refs 失败也绝不回退 npm')
 })
 
 // ── fork 归档安装 ────────────────────────────────────────────────────────
