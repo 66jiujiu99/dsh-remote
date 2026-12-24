@@ -35,6 +35,7 @@ import {
   resolveNodeBinary,
 } from '../lib/proxy-agent.js'
 import { baseSshArgs, sshSpawnEnv } from '../lib/openssh.js'
+import { connectTargetFor, applyConnectTarget } from '../lib/connect-target.js'
 
 // ── fake proxies ─────────────────────────────────────────────────────────────
 
@@ -719,21 +720,52 @@ test('openssh: a SOCKS5 proxy becomes ProxyCommand=, never a jump host', { skip:
   assert.ok(!args.join(' ').includes('topsecret-proxy-password'), 'the proxy password travels in the env, not in argv')
 })
 
-test('openssh: an SSH jump host stays -J and gets no ProxyCommand', () => {
+test('openssh: an SSH jump host uses an ssh -W ProxyCommand, never the network proxy bridge', () => {
   const jump = baseSshArgs({ host: 'target.internal', proxy: { host: 'jump.example', username: 'edge', port: 2222 } })
-  assert.ok(jump.includes('-J'))
-  assert.ok(jump.includes('edge@jump.example:2222'), 'user, host and non-default port all reach ssh')
-  assert.ok(!jump.some((arg) => arg.startsWith('ProxyCommand=')))
+  // Upstream #351 replaced -J with an explicit ProxyCommand so the inner ssh -W
+  // inherits host-key/auth options. Keep that, and never confuse it with the
+  // SOCKS5/HTTP network-proxy bridge.
+  assert.ok(!jump.includes('-J'))
+  const jumpPc = jump.filter((arg) => arg.startsWith('ProxyCommand='))
+  assert.equal(jumpPc.length, 1, 'exactly one ProxyCommand option')
+  assert.match(jumpPc[0], /^ProxyCommand=ssh -W %h:%p /)
+  assert.ok(jumpPc[0].includes('edge@jump.example'), 'user and jump host reach ssh -W')
+  assert.ok(jumpPc[0].includes('2222'), 'non-default jump port reaches ssh')
+  assert.ok(!jumpPc[0].includes('proxy-connect.js'), 'jump host does not use the network proxy bridge')
 
   const plainJump = baseSshArgs({ host: 'target.internal', proxy: { type: 'ssh', host: 'jump.example' } })
-  assert.ok(plainJump.includes('-J'))
-  assert.ok(plainJump.includes('jump.example'), 'the default port 22 is implied, not spelled out')
-  assert.ok(!plainJump.some((arg) => arg.startsWith('ProxyCommand=')))
+  assert.ok(!plainJump.includes('-J'))
+  const plainPc = plainJump.filter((arg) => arg.startsWith('ProxyCommand='))
+  assert.equal(plainPc.length, 1)
+  assert.ok(plainPc[0].includes('jump.example'), 'the default port 22 is implied, not spelled out')
+  assert.ok(!plainPc[0].includes('-p 22 '), 'the default port 22 is not passed with -p')
+  assert.ok(!plainPc[0].includes('proxy-connect.js'))
 
   // No proxy at all: neither form appears.
   const direct = baseSshArgs({ host: 'target.internal' })
   assert.ok(!direct.includes('-J'))
   assert.ok(!direct.some((arg) => arg.startsWith('ProxyCommand=')))
+})
+
+test('connectTargetFor / applyConnectTarget: a machine network proxy survives alias folding, unless ProxyCommand owns the dial', () => {
+  const eff = {
+    host: 'real.example', port: 2222, username: 'dev',
+    sshAlias: 'myalias', sshConfigName: 'myalias', sshConfigMatched: true,
+    backend: 'openssh',
+    proxy: { type: 'socks5', host: '127.0.0.1', port: 7897 },
+  }
+  const t = connectTargetFor(eff)
+  assert.equal(t.aliasNative, true)
+  assert.equal(t.host, 'myalias')
+  assert.equal(t.proxy && t.proxy.type, 'socks5')
+
+  const cfg = { host: 'real.example', port: 2222, proxy: undefined }
+  applyConnectTarget(cfg, eff)
+  assert.equal(cfg.host, 'myalias')
+  assert.equal(cfg.proxy && cfg.proxy.host, '127.0.0.1')
+
+  // ~/.ssh/config ProxyCommand hosts must run their own command in system ssh.
+  assert.equal(connectTargetFor({ ...eff, requiresSystemSsh: true }).proxy, undefined)
 })
 
 test('proxyEnv: the descriptor travels in DSH_REMOTE_PROXY_SPEC, jump hosts do not', () => {

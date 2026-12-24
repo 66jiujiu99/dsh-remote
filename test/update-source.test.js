@@ -558,3 +558,86 @@ test('applyUpdate still installs an npm-source tarball offline', async () => {
     } finally { rmSync(tarballPath, { force: true }) }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+// ── GitHub 源码归档：pax `g` 全局头与不含 node_modules 的依赖保护 ─────────────
+
+function typedTarHeader(name, size, type) {
+  const h = tarHeader(name, size)
+  h.write(type, 156, 1, 'ascii')
+  h.fill(' ', 148, 156)
+  let sum = 0
+  for (const b of h) sum += b
+  h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+  return h
+}
+
+function makeGitArchiveLikeTarball(files, commit, { includeGlobalPax = true } = {}) {
+  const chunks = []
+  if (includeGlobalPax) {
+    const gData = Buffer.from(`52 comment=${commit}\n`, 'ascii')
+    chunks.push(typedTarHeader('pax_global_header', gData.length, 'g'), gData)
+    const pad = Math.ceil(gData.length / 512) * 512 - gData.length
+    if (pad) chunks.push(Buffer.alloc(pad))
+  }
+  for (const [rel, content] of Object.entries(files)) {
+    const data = Buffer.from(content)
+    chunks.push(tarHeader(`dsh-remote-${commit}/${rel}`, data.length), data)
+    const pad = Math.ceil(data.length / 512) * 512 - data.length
+    if (pad) chunks.push(Buffer.alloc(pad))
+  }
+  chunks.push(Buffer.alloc(1024))
+  return gzipSync(Buffer.concat(chunks))
+}
+
+test('applyUpdate installs a git-archive style GitHub tarball with a g header, keeping installed node_modules', async () => {
+  const deps = { dependencies: { ssh2: '^1.16.0' }, bundleDependencies: ['ssh2'] }
+  const dir = makeInstall({ version: '2.1.2' })
+  mkdirSync(path.join(dir, 'node_modules', 'ssh2'), { recursive: true })
+  writeFileSync(path.join(dir, 'node_modules', 'ssh2', 'package.json'), JSON.stringify({ name: 'ssh2', version: '1.16.0' }))
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'dsh-remote', version: '2.1.2', ...deps }))
+  try {
+    const tarball = makeGitArchiveLikeTarball({
+      'lib/index.js': NEW_INDEX,
+      'package.json': JSON.stringify({ name: 'dsh-remote', version: '2.1.3-fork.1', ...deps }),
+    }, SHA)
+    const result = await applyUpdate('2.1.3-fork.1', {
+      dir,
+      fetchImpl: githubFetch({ version: '2.1.3-fork.1', tarball }),
+      source: { kind: 'github', owner: 'o', repo: 'r', ref: SHA },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.source, 'github')
+    assert.equal(result.commit, SHA)
+    assert.match(readFileSync(path.join(dir, 'lib', 'index.js'), 'utf8'), /NEW INDEX/)
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '2.1.3-fork.1')
+    assert.equal(
+      JSON.parse(readFileSync(path.join(dir, 'node_modules', 'ssh2', 'package.json'), 'utf8')).version,
+      '1.16.0',
+      'GitHub source archive does not carry node_modules, so installed ssh2 is kept',
+    )
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('applyUpdate refuses a GitHub source tarball whose dependency ranges changed', async () => {
+  const dir = makeInstall({ version: '2.1.2' })
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: 'dsh-remote', version: '2.1.2', dependencies: { 'iconv-lite': '^0.7.3' },
+  }))
+  try {
+    const tarball = makeGitArchiveLikeTarball({
+      'lib/index.js': NEW_INDEX,
+      'package.json': JSON.stringify({
+        name: 'dsh-remote', version: '2.1.3-fork.1', dependencies: { 'iconv-lite': '^0.8.0' },
+      }),
+    }, SHA)
+    await assert.rejects(
+      () => applyUpdate('2.1.3-fork.1', {
+        dir,
+        fetchImpl: githubFetch({ version: '2.1.3-fork.1', tarball }),
+        source: { kind: 'github', owner: 'o', repo: 'r', ref: SHA },
+      }),
+      /dependency change requires reinstall/,
+    )
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '2.1.2')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

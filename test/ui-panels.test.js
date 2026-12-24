@@ -171,7 +171,7 @@ test('the machine list shows the badges a user needs to tell machines apart', as
   } finally { ui.dispose() }
 })
 
-test('saved hosts expose configuration actions without workspace or global-target controls', async () => {
+test('saved hosts expose configuration and current-machine actions without workspace or global-target controls', async () => {
   const machines = [{ ...MACHINE, id: 'm-1', name: 'first' }, { ...MACHINE, id: 'm-2', name: 'second' }]
   const ui = mountClient({ fetch: stubFetch({ machines, currentId: 'm-1' }).fetch })
   try {
@@ -179,8 +179,10 @@ test('saved hosts expose configuration actions without workspace or global-targe
     const labels = ui.buttons(tree).map((b) => b.label)
     assert.equal(labels.filter(label => /^编辑$/.test(label)).length, 2)
     assert.equal(labels.filter(label => /^删除$/.test(label)).length, 2)
-    assert.equal(labels.some(label => /^(连接|打开项目|默认目录|选目录|设为当前|清除默认目标)$/.test(label)), false)
-    assert.equal(ui.elements(tree).filter(element => element.props.className === 'dsh-rw-settings-probe').length, 2)
+    assert.equal(labels.filter(label => /^设为当前$/.test(label)).length, 1,
+      'only the non-current host needs 设为当前 (issue #392)')
+    assert.equal(labels.some(label => /^(连接|打开项目|默认目录|选目录|清除默认目标)$/.test(label)), false)
+    assert.equal(ui.elements(tree).filter(element => element.props.className?.includes('dsh-rw-settings-probe')).length, 2)
     // A disabled control must still explain itself.
     const mute = ui.buttons(tree).filter((b) => b.disabled && !b.title)
     assert.deepEqual(mute.map((b) => b.label), [],
@@ -222,7 +224,7 @@ test('SSH config hosts have a connectivity indicator and saved aliases are not d
     // second one for the same alias.
     const aliasSpans = ui.elements(tree).filter((el) => el.type === 'span' && ui.textOf(el).trim() === 'saved-box')
     assert.equal(aliasSpans.length, 1, `saved-box must be listed exactly once, got ${aliasSpans.length}`)
-    const probes = ui.elements(tree).filter(element => element.props.className === 'dsh-rw-settings-probe')
+    const probes = ui.elements(tree).filter(element => element.props.className?.includes('dsh-rw-settings-probe'))
     assert.equal(probes.length, 2, 'one independent connectivity result per host')
   } finally { ui.dispose() }
 })

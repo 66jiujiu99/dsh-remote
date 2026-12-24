@@ -103,6 +103,7 @@ export async function createHost({ machines = [], currentId = null, config = {},
         }
       }
       if (name === 'commands') {
+        if (services.commands) return services.commands
         return {
           register(cmd) {
             commands.set(cmd.name, cmd)
@@ -110,7 +111,7 @@ export async function createHost({ machines = [], currentId = null, config = {},
           },
         }
       }
-      if (name === 'logger') return { info() {}, warn() {}, error() {}, debug() {} }
+      if (name === 'logger') return { info() {}, warn() {}, error() {}, debug() {}, ...services.logger }
       if (provided.has(name)) return provided.get(name)
       return services[name]
     },
@@ -128,7 +129,10 @@ export async function createHost({ machines = [], currentId = null, config = {},
   }
 
   const mod = await import(`../../lib/index.js?host=${Math.random().toString(36).slice(2)}`)
-  await mod.apply(ctx, { ...DEFAULT_CONFIG, ...config })
+  // OpenSSH resolves the real user's home even when a test sets HOME.
+  // Pin loopback fixture keys to this disposable host instead.
+  const testConfig = { ...DEFAULT_CONFIG, knownHostsFile: path.join(home, 'known_hosts'), ...config }
+  await mod.apply(ctx, { ...testConfig })
 
   const readMachines = () => {
     if (!existsSync(registryFile)) return []
@@ -156,7 +160,7 @@ export async function createHost({ machines = [], currentId = null, config = {},
     sections,
     listeners,
     provided,
-    config: { ...DEFAULT_CONFIG, ...config },
+    config: testConfig,
     /** The in-process API the plugin registered as `ctx.dshRemote`, if any. */
     get api() { return provided.get('dshRemote') },
     readMachines,
@@ -190,10 +194,10 @@ export async function createHost({ machines = [], currentId = null, config = {},
  *
  * @param {Map<string, object>} routes
  * @param {string} routePath
- * @param {object} [opts] - `method`, `body` (object or string), `raw`, `url`, `headers`.
+ * @param {object} [opts] - `method`, `body` (object or string), `raw`, `url`, `headers`, `socket`.
  * @returns {Promise<{status:number, headers:object, raw:string, json:object|null, rejected:Error|null}>}
  */
-export async function callRoute(routes, routePath, { method = 'POST', body = {}, raw = false, url, headers = {} } = {}) {
+export async function callRoute(routes, routePath, { method = 'POST', body = {}, raw = false, url, headers = {}, socket } = {}) {
   // The real webserver dispatches on the PATHNAME; a query string is data for the
   // handler (`?id=…`, `?sessionId=…`), never part of the lookup key.
   const pathname = String(routePath).split('?')[0]
@@ -204,6 +208,9 @@ export async function callRoute(routes, routePath, { method = 'POST', body = {},
   req.method = method
   req.url = url || routePath
   req.headers = { host: '127.0.0.1:3080', ...headers }
+  // The real webserver hands handlers an IncomingMessage; routes that care about
+  // the client's origin (`/local-pick`) read the peer address from here.
+  if (socket) req.socket = socket
   const res = {
     statusCode: 0,
     headers: {},

@@ -192,6 +192,44 @@ test('listSessionDirs resolves both spellings of the same physical mirror', (t) 
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
+test('listSessionDirs sees added and removed sessions across calls (the header cache is not an index)', () => {
+  // The scan caches each session's header facts (immutable per directory) but
+  // the DIRECTORY LIST is re-read every call, so a session created or deleted
+  // between two calls must show up / disappear immediately — the cache must
+  // never behave like a stale index.
+  const home = tempHome()
+  try {
+    const cwd = seedMirror(home)
+    const sessionsRoot = path.join(home, 'sessions')
+    seedSession(sessionsRoot, cwd, 'session-a')
+    assert.deepEqual(listSessionDirs({ sessionsRoot, cwd }).map((s) => s.id), ['session-a'])
+
+    const added = seedSession(sessionsRoot, cwd, 'session-b', { version: 4, suffix: '.zstd' })
+    assert.deepEqual(listSessionDirs({ sessionsRoot, cwd }).map((s) => s.id).sort(), ['session-a', 'session-b'])
+
+    rmSync(added, { recursive: true, force: true })
+    assert.deepEqual(listSessionDirs({ sessionsRoot, cwd }).map((s) => s.id), ['session-a'])
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('listSessionDirs does not cache a missing header before the session log is written', () => {
+  // A session directory can exist BEFORE its first log line is complete. The
+  // index caches header facts for speed, but caching that early empty result
+  // would make the session invisible forever (and cleanup would never find it).
+  const home = tempHome()
+  try {
+    const cwd = seedMirror(home)
+    const sessionsRoot = path.join(home, 'sessions')
+    const dir = path.join(sessionsRoot, projectKey(cwd), encodeSegment('session-late'))
+    mkdirSync(dir, { recursive: true })
+    assert.deepEqual(listSessionDirs({ sessionsRoot, cwd }), [], 'no readable header yet')
+
+    writeFileSync(path.join(dir, 'session.jsonl'), JSON.stringify({ type: 'session', version: 0, id: 'session-late', cwd, createdAt: 0 }) + '\n')
+    assert.deepEqual(listSessionDirs({ sessionsRoot, cwd }).map((s) => s.id), ['session-late'],
+      'a header that appears after the first scan must be picked up')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('deleteSessionsFor skips live sessions unless forced', async () => {
   const home = tempHome()
   try {

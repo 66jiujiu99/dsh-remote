@@ -20,6 +20,7 @@ import { createHost } from './harness/plugin-host.js'
 
 /** Every route the plugin is expected to register, with the methods it serves. */
 const ROUTES = [
+  { path: '/dsh-remote/environment', allow: ['GET', 'POST'], body: true },
   { path: '/dsh-remote/status', allow: ['GET'] },
   { path: '/dsh-remote/workspace-context', allow: ['GET'] },
   { path: '/dsh-remote/resolve-mirror', allow: ['GET'] },
@@ -57,6 +58,7 @@ const ROUTES = [
   // workspace cleanup (web/desktop face of the TUI cleanup page, issue #96)
   { path: '/dsh-remote/workspace-mirrors', allow: ['GET'] },
   { path: '/dsh-remote/workspace-cleanup', allow: ['POST'], body: true },
+  { path: '/dsh-remote/studio', allow: ['POST'], body: true },
   { path: '/dsh-remote/git', allow: ['GET'] },
   { path: '/dsh-remote/search', allow: ['GET', 'POST'], body: true },
   // fs surface (lib/routes-fs.js)

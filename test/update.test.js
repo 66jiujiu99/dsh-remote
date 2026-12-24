@@ -9,6 +9,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { gzipSync } from 'node:zlib'
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -27,6 +28,7 @@ import {
   gtVersion,
   isInstalledCopy,
   LOADED_VERSION,
+  parseTar,
   reloadSelf,
   scheduleSelfReload,
   selfDir,
@@ -41,7 +43,7 @@ const applyUpdate = (version, options = {}) => applyUpdatePackage(version, { sou
 // ── fabricated npm tarball (POSIX ustar, regular files only) ──────────────
 
 /** One 512-byte ustar header for a regular file of `size` bytes. */
-function tarHeader(name, size) {
+function tarHeader(name, size, type = '0', prefix = '') {
   const h = Buffer.alloc(512)
   h.write(name, 0, 100, 'utf8')
   h.write('000644 \0', 100, 8, 'ascii') // mode
@@ -50,9 +52,10 @@ function tarHeader(name, size) {
   h.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii')
   h.write('00000000000\0', 136, 12, 'ascii') // mtime
   h.write('        ', 148, 8, 'ascii') // checksum placeholder
-  h.write('0', 156, 1, 'ascii') // typeflag: regular file
+  h.write(type, 156, 1, 'ascii')
   h.write('ustar\0', 257, 6, 'ascii')
   h.write('00', 263, 2, 'ascii')
+  h.write(prefix, 345, 155, 'utf8')
   let sum = 0
   for (const b of h) sum += b
   h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
@@ -218,6 +221,43 @@ test('applyUpdate refuses tarball entries that escape the package directory', as
   }
 })
 
+test('applyUpdate rejects normalized duplicate tar paths instead of silently overwriting', async () => {
+  const dir = makeInstall()
+  try {
+    const tarball = makeTarball({
+      'package.json': NEW_FILES['package.json'],
+      'lib/index.js': NEW_INDEX,
+      'lib/./client.js': 'first path variant must not be overwritten',
+      'lib/client.js': 'second path variant must fail the whole update',
+    })
+    await assert.rejects(
+      () => applyUpdate('0.2.0', { dir, fetchImpl: makeFetch({ version: '0.2.0', tarball }) }),
+      /duplicate tarball path: package\/lib\/client\.js/,
+    )
+    assert.equal(readFileSync(path.join(dir, 'lib', 'client.js'), 'utf8'), 'OLD CLIENT')
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '0.1.0')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseTar supports ustar prefixes and fails closed on PAX/GNU long-name records', () => {
+  const data = Buffer.from('long path payload')
+  const prefix = 'package/lib/' + 'nested/'.repeat(18) + 'deep'
+  const header = tarHeader('module.js', data.length, '0', prefix)
+  const padding = Buffer.alloc(512 - data.length)
+  assert.deepEqual(parseTar(Buffer.concat([header, data, padding, Buffer.alloc(1024)])), [{
+    name: prefix + '/module.js', data, type: '0',
+  }])
+  for (const type of ['x', 'g', 'L', 'K']) {
+    const extended = tarHeader('././@LongName', data.length, type)
+    assert.throws(
+      () => parseTar(Buffer.concat([extended, data, padding, Buffer.alloc(1024)])),
+      new RegExp(`unsupported tar long-path metadata \\(${type}\\)`),
+    )
+  }
+})
+
 test('applyUpdate accepts a relative install directory', async () => {
   const dir = makeInstall()
   try {
@@ -323,16 +363,17 @@ test('applyUpdate detects a silent content mismatch and restores the old tree', 
   }
 })
 
-test('a rollback failure retains the backup and reports the original failure', async () => {
+test('a rollback failure retains one backup, persists its recovery map and blocks retries', async () => {
   const dir = makeInstall()
+  const files = { ...NEW_FILES, 'lib/added.js': '// NEW FILE\n' }
   try {
-    const fetchImpl = makeFetch({ version: '0.2.0', tarball: makeTarball(NEW_FILES) })
+    const fetchImpl = makeFetch({ version: '0.2.0', tarball: makeTarball(files) })
     await assert.rejects(
       () => applyUpdate('0.2.0', {
         dir,
         fetchImpl,
         writeFileAtomic(dest, bytes) {
-          if (dest.endsWith('client.js')) throw new Error('injected write failure')
+          if (dest.endsWith('package.json')) throw new Error('injected write failure')
           writeFileAtomic(dest, bytes)
         },
         restoreFile() { throw new Error('restore blocked') },
@@ -342,6 +383,156 @@ test('a rollback failure retains the backup and reports the original failure', a
     const leftovers = readdirSync(dir).filter((n) => n.startsWith('.dsh-remote-update-'))
     assert.equal(leftovers.length, 1, 'the backup directory must be retained when rollback itself fails')
     assert.equal(existsSync(path.join(dir, leftovers[0], 'backup')), true)
+    const marker = path.join(dir, '.dsh-remote-recovery')
+    assert.equal(existsSync(marker), true)
+    const recovery = JSON.parse(readFileSync(marker, 'utf8'))
+    assert.match(recovery.detail, /backup retained at .*dsh-remote-update-/)
+    assert.equal(recovery.backupRoot, `${leftovers[0]}/backup`)
+    assert.equal(recovery.files.length, 4)
+
+    const oldFiles = {
+      'lib/index.js': 'OLD INDEX',
+      'lib/client.js': 'OLD CLIENT',
+      'package.json': JSON.stringify({ name: 'dsh-remote', version: '0.1.0' }, null, 2),
+    }
+    for (const [dest, content] of Object.entries(oldFiles)) {
+      const entry = recovery.files.find((file) => file.dest === dest)
+      assert.ok(entry, `recovery must name ${dest}`)
+      assert.equal(entry.existed, true)
+      assert.equal(entry.action, 'restore')
+      assert.equal(entry.backup.startsWith(`${recovery.backupRoot}/`), true)
+      assert.match(path.basename(entry.backup), /^(0|[1-9]\d*)$/)
+      assert.equal(readFileSync(path.join(dir, entry.backup), 'utf8'), content,
+        `${dest} must map to its own retained backup`)
+    }
+    assert.deepEqual(recovery.files.find((file) => file.dest === 'lib/added.js'), {
+      dest: 'lib/added.js', backup: null, existed: false, action: 'delete',
+    }, 'a newly added file must be deleted rather than restored')
+
+    await assert.rejects(
+      () => applyUpdate('0.2.0', { dir, fetchImpl }),
+      /update requires manual recovery; refusing to create another backup/,
+    )
+    assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('.dsh-remote-update-')), leftovers,
+      'a retry must refuse before creating another backup')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ── transactional completeness (continues #164, commit 25e0e95) ───────────
+//
+// #164 made the self-update transactional and its header promise is that a
+// failed apply can never leave a half-applied tree. Two verified defects
+// remained in applyUpdate, fixed together as one completeness change:
+//   1. the rollback loop `break`ed at the first restore failure, so every
+//      file behind it stayed NEW — producing exactly the promised-impossible
+//      mixed tree (and auto-update then retried the same doomed swap forever);
+//   2. files the new tarball dropped were never removed, so the marker ended
+//      up claiming a version whose tree was not what shipped.
+
+test('rollback attempts every file even when one restore fails (ENOTDIR)', async () => {
+  // Verified defect: the old tree ships the extension-less FILE `lib/tui`,
+  // the new tarball turns that path into a directory (lib/tui/helper.js).
+  // The install dies ENOTDIR right after lib/index.js landed, and the
+  // reverse-order rollback meets the never-existed helper.js FIRST:
+  // rmSync(lib/tui/helper.js) throws ENOTDIR again (its parent is still the
+  // old file), and the loop used to give up right there — index.js and
+  // client.js stayed NEW while package.json stayed OLD. The rollback must
+  // attempt EVERY file independently, keep the first failure in the error
+  // message, and still restore the rest so the tree ends fully old.
+  const dir = makeInstall()
+  writeFileSync(path.join(dir, 'lib', 'tui'), 'export const oldTuiFile = 1\n')
+  const files = {
+    ...NEW_FILES,
+    'lib/tui/helper.js': '// NEW HELPER\n' + 'z'.repeat(180) + '\n',
+  }
+  try {
+    // WHICH step dies first is platform-specific: POSIX reaches the install hop
+    // (rename onto a path whose parent is a file) and fails ENOTDIR, so the
+    // rollback also meets the path and its failure names it; Windows fails one
+    // step earlier while creating the temp file inside the same blocking path
+    // (ENOENT) and the rollback then has nothing to fail on. Both shapes must
+    // name the blocking path, and the invariant asserted below — the tree ends
+    // fully old — is what the fix is about.
+    let failure = null
+    await assert.rejects(
+      () => applyUpdate('0.2.0', { dir, fetchImpl: makeFetch({ version: '0.2.0', tarball: makeTarball(files) }) }),
+      (error) => {
+        failure = error
+        // Both platform shapes name the blocking path (see the comment above).
+        return /lib[\\/]tui[\\/]helper\.js/.test(String((error && error.message) || error))
+      },
+    )
+    // On the unfixed code index.js stayed NEW here — this is the red case.
+    assert.equal(readFileSync(path.join(dir, 'lib', 'index.js'), 'utf8'), 'OLD INDEX')
+    assert.equal(readFileSync(path.join(dir, 'lib', 'client.js'), 'utf8'), 'OLD CLIENT')
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '0.1.0')
+    // The blocking old file itself is untouched: the install failed before
+    // stale-file cleanup could run, so the fully-old tree keeps it.
+    assert.equal(readFileSync(path.join(dir, 'lib', 'tui'), 'utf8'), 'export const oldTuiFile = 1\n')
+    assert.equal(existsSync(path.join(dir, '.dsh-remote-updated')), false)
+    // A restore that keeps failing keeps the backup for manual recovery. On
+    // Windows the install dies BEFORE the legacy hop, so every restore
+    // succeeded and the backup is cleaned up like any other clean rollback —
+    // asserting the retention there would be asserting the platform again.
+    const leftovers = readdirSync(dir).filter((n) => n.startsWith('.dsh-remote-update-'))
+    if (/rollback failed/.test(String((failure && failure.message) || failure))) {
+      assert.equal(leftovers.length, 1, 'a restore that keeps failing must keep the backup')
+      assert.equal(existsSync(path.join(dir, leftovers[0], 'backup')), true)
+    } else {
+      assert.equal(leftovers.length, 0, 'a clean rollback must not leave a backup behind')
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('applyUpdate removes files the new tarball no longer ships', async () => {
+  // Verified defect: a file dropped from the new tarball survived every
+  // update (lib/legacy-helper.js stayed on disk while the marker claimed
+  // 0.2.0), so the install claimed a version whose tree was not what
+  // shipped. The removal joins the same transaction and is reported in a
+  // `removed` list next to `changed`.
+  const dir = makeInstall()
+  writeFileSync(path.join(dir, 'lib', 'legacy-helper.js'), '// dropped in 0.2.0\n')
+  try {
+    const res = await applyUpdate('0.2.0', {
+      dir,
+      fetchImpl: makeFetch({ version: '0.2.0', tarball: makeTarball(NEW_FILES) }),
+    })
+    assert.equal(existsSync(path.join(dir, 'lib', 'legacy-helper.js')), false)
+    assert.deepEqual(res.removed, ['lib/legacy-helper.js'])
+    assert.deepEqual(res.changed.sort(), ['lib/client.js', 'lib/index.js', 'package.json'])
+    assert.equal(readFileSync(path.join(dir, '.dsh-remote-updated'), 'utf8'), '0.2.0')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a failed update resurrects the stale files it had already removed', async () => {
+  // The removal is part of the same transaction, not a post-success sweep:
+  // each removed file is backed up first, so a later failure must bring it
+  // back and leave the tree fully old again.
+  const dir = makeInstall()
+  writeFileSync(path.join(dir, 'lib', 'legacy-helper.js'), '// dropped in 0.2.0\n')
+  try {
+    const fetchImpl = makeFetch({ version: '0.2.0', tarball: makeTarball(NEW_FILES) })
+    await assert.rejects(
+      () => applyUpdate('0.2.0', {
+        dir,
+        fetchImpl,
+        writeFileAtomic(dest, bytes) {
+          writeFileAtomic(dest, dest.endsWith('client.js') ? Buffer.from('CORRUPT') : bytes)
+        },
+      }),
+      /applied file mismatch: lib.*client\.js/,
+    )
+    assert.equal(readFileSync(path.join(dir, 'lib', 'legacy-helper.js'), 'utf8'), '// dropped in 0.2.0\n')
+    assert.equal(readFileSync(path.join(dir, 'lib', 'index.js'), 'utf8'), 'OLD INDEX')
+    assert.equal(readFileSync(path.join(dir, 'lib', 'client.js'), 'utf8'), 'OLD CLIENT')
+    assert.equal(JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).version, '0.1.0')
+    assert.equal(existsSync(path.join(dir, '.dsh-remote-updated')), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -541,6 +732,79 @@ test('clearSelfModuleCache honours an explicit package dir', () => {
     assert.equal(clearSelfModuleCache({ internal: { loadCache } }, dir), 1)
     assert.equal(Map.prototype.has.call(loadCache, url), false)
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function makeInstalledCacheDir(prefix) {
+  const home = mkdtempSync(path.join(tmpdir(), prefix))
+  return { home, dir: path.join(home, 'node_modules', 'dsh-remote') }
+}
+
+test('clearSelfModuleCache evicts bundled CJS dependencies as well as lib files', () => {
+  const { home, dir } = makeInstalledCacheDir('dsh-remote-clear-bundle-')
+  try {
+    mkdirSync(path.join(dir, 'lib'), { recursive: true })
+    mkdirSync(path.join(dir, 'node_modules', 'ssh2', 'lib'), { recursive: true })
+    writeFileSync(path.join(dir, 'lib', 'index.js'), 'export const a = 1\n')
+    writeFileSync(path.join(dir, 'node_modules', 'ssh2', 'lib', 'index.js'), 'module.exports = {}\n')
+    const urls = [
+      pathToFileURL(path.join(dir, 'lib', 'index.js')).href,
+      pathToFileURL(path.join(dir, 'node_modules', 'ssh2', 'lib', 'index.js')).href,
+    ]
+    const loadCache = new Map(urls.map((url) => [url, { stub: true }]))
+    assert.equal(clearSelfModuleCache({ internal: { loadCache } }, dir), 2)
+    for (const url of urls) assert.equal(Map.prototype.has.call(loadCache, url), false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('clearSelfModuleCache really reloads a changed bundled CJS module through a /tmp realpath', () => {
+  const { home, dir } = makeInstalledCacheDir('dsh-remote-clear-real-cjs-')
+  const req = createRequire(import.meta.url)
+  let cacheKey
+  try {
+    const file = path.join(dir, 'node_modules', 'ssh2', 'index.js')
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, 'module.exports = { version: 1 }\n')
+    assert.equal(req(file).version, 1)
+    cacheKey = req.resolve(file)
+    writeFileSync(file, 'module.exports = { version: 2 }\n')
+    assert.equal(req(file).version, 1, 'the old module must initially be cached')
+    clearSelfModuleCache({ internal: { loadCache: new Map() } }, dir)
+    assert.equal(req(file).version, 2, 'hot reload must execute the changed bytes, not cached ssh2')
+    rmSync(file, { force: true })
+    clearSelfModuleCache({ internal: { loadCache: new Map() } }, dir)
+    assert.equal(req.cache[cacheKey], undefined, 'even a deleted bundled file must leave require.cache')
+  } finally {
+    delete req.cache[cacheKey]
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('clearSelfModuleCache leaves a dev checkout host dependency caches untouched', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-remote-clear-dev-'))
+  const req = createRequire(import.meta.url)
+  let hostCacheKey
+  try {
+    const ownFile = path.join(dir, 'lib', 'index.js')
+    const hostFile = path.join(dir, 'node_modules', 'ssh2', 'index.js')
+    mkdirSync(path.dirname(ownFile), { recursive: true })
+    mkdirSync(path.dirname(hostFile), { recursive: true })
+    writeFileSync(ownFile, 'export const own = 1\n')
+    writeFileSync(hostFile, 'module.exports = { host: true }\n')
+    req(hostFile)
+    hostCacheKey = req.resolve(hostFile)
+    const ownUrl = pathToFileURL(ownFile).href
+    const hostUrl = pathToFileURL(hostFile).href
+    const loadCache = new Map([[ownUrl, { own: true }], [hostUrl, { host: true }]])
+    assert.equal(clearSelfModuleCache({ internal: { loadCache } }, dir), 1)
+    assert.equal(loadCache.has(ownUrl), false)
+    assert.equal(loadCache.has(hostUrl), true, 'dev/link node_modules belongs to the source checkout')
+    assert.ok(req.cache[hostCacheKey], 'the real host CJS cache entry must also survive')
+  } finally {
+    delete req.cache[hostCacheKey]
     rmSync(dir, { recursive: true, force: true })
   }
 })

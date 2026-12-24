@@ -1,7 +1,7 @@
 # 排查手册（dsh-remote）
 
 > 从 README 搬来的完整版：每一条「已修」背后都有根因故事与设计权衡，读它们能少走很多弯路。
-> 只想快速自救请看 [README 的常见问题速查](../README.md#常见问题--排查)。
+> 只想快速自救请看 [参考文档的常见问题速查](./reference.zh.md#常见问题--排查)。
 
 ## 多台主机都出现“Connection lost before handshake”
 
@@ -93,7 +93,7 @@ npm 源不可用时，更新器尝试官方 GitHub Release 的稳定版及版本
 
 **远程会话看不到工作区的 AGENTS.md**（issue #68）—— 已修（0.8.52+）。核心的指令加载只认本地文件系统，
 而远程会话的 cwd 是本地镜像，远端仓库的 AGENTS.md 以前永远进不了模型上下文。现在 `rw_pick_workspace`
-成功时会对远程工作区做浅扫（根 + 向下 ≤2 层，只匹配 `AGENTS.md`/`CLAUDE.md`），把命中的文件按三向安全
+成功时会对远程工作区做浅扫（根 + 向下 ≤2 层，同目录先读 `AGENTS.md` 和 `CLAUDE.md`，再读 `AGENTS.local.md` 和 `CLAUDE.local.md`），把命中的文件按三向安全
 规则同步进本地镜像（根级文件由此进入核心自己的注入链路，与本地会话一致），并把路径+标题索引渲染进
 system prompt，提示模型编辑前用 `rw_read_file` 阅读嵌套层的指令。全树递归扫描与插件侧全文注入都**刻意
 不做**（前者会扫穿多项目根目录，后者会与核心的注入管线并行打架）。
@@ -140,7 +140,7 @@ cwd 就是 `$DSH_HOME/remote-workspaces/…` 的本地镜像（编辑与 `rw_*` 
 操作系统钥匙串都行），终端里 ssh 的密码提示会由本机凭据桥自动应答；用私钥 / agent / `~/.ssh/config`
 别名的机器本来就不问。动态码（OTP）机器仍需每次输入——那是一次性码，没法替你存。
 
-**主机指纹变了** —— `/remote forget-key`（或设置页 → 机器 → 重新信任）。
+**主机指纹变了** —— `/remote forget-key`（或设置页 → 机器 → 重新信任）。使用 `openssh` 时，请先向主机管理员核实指纹。只要 `<DSH_HOME>/remote-workspaces/known_hosts` 仍存在，它和 `~/.ssh/known_hosts` 就会替代自定义的 `UserKnownHostsFile`。两处的普通密钥均可能被接受，请同时检查是否有过期记录。确认所需密钥已迁入 SSH 配置指定的文件后，将旧文件移出原路径即可恢复 SSH 的文件选择。
 
 **连接报「认证失败」** —— 检查用户名/密码/私钥路径；加密私钥要填 Passphrase；需要动态码时勾选 keyboard-interactive。
 

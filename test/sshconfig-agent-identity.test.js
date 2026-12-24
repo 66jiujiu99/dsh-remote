@@ -75,15 +75,20 @@ test('expandSshTokens: %% is literal, unknown tokens are kept', () => {
 test('isPublicKeyPath / publicKeyBlob', () => {
   assert.equal(isPublicKeyPath('/k/id.pub'), true)
   assert.equal(isPublicKeyPath('/k/id'), false)
-  const pair = utils.generateKeyPairSync('ed25519')
-  const blob = publicKeyBlob(pair.public)
-  assert.ok(Buffer.from(utils.parseKey(pair.public).getPublicSSH()).equals(blob))
+  const publicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICv7yH0Oj7I57TW5FH8CkEWH2HweU71tMnLWzw84ELWt'
+  const blob = publicKeyBlob(publicKey)
+  assert.ok(Buffer.from(utils.parseKey(publicKey).getPublicSSH()).equals(blob))
   assert.equal(publicKeyBlob('garbage'), null)
 })
 
 test('PreferredKeyAgent puts the wanted key first, or alone with IdentitiesOnly', async () => {
-  const a = utils.parseKey(utils.generateKeyPairSync('ed25519').public)
-  const b = utils.parseKey(utils.generateKeyPairSync('ed25519').public)
+  // Fixed keys: this assertion is about agent ordering, not key generation.
+  // Randomly generated keys made the CI failure impossible to reproduce and
+  // occasionally left parseKey() returning an Error instead of a ParsedKey.
+  const a = utils.parseKey('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICv7yH0Oj7I57TW5FH8CkEWH2HweU71tMnLWzw84ELWt')
+  const b = utils.parseKey('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGjPThHWc+vxcDyZHeSs7KeqNvp1iVXCTUHio9YWGyxI')
+  assert.equal(typeof a.getPublicSSH, 'function', 'fixture A must be a ParsedKey')
+  assert.equal(typeof b.getPublicSSH, 'function', 'fixture B must be a ParsedKey')
   const inner = { getIdentities: (cb) => cb(null, [a, b]), sign: () => {} }
   const want = Buffer.from(b.getPublicSSH())
   const list = (only) => new Promise((resolve, reject) => {

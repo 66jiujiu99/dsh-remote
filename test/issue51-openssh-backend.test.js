@@ -101,9 +101,13 @@ test('#51: BatchMode is on for key/agent/GSSAPI and OFF when a secret is offered
   assert.ok(withSecret.includes('NumberOfPasswordPrompts=1'), 'the prompt count must stay bounded')
 })
 
-test('#51: an explicit jump host maps onto -J, and hostKeyMode onto StrictHostKeyChecking', () => {
+test('#51: an explicit jump host maps onto a fully-optioned ProxyCommand, and hostKeyMode onto StrictHostKeyChecking', () => {
   const args = baseSshArgs(baseConfig({ proxy: { host: 'bastion', port: 2222, username: 'jump' } })).join(' ')
-  assert.ok(args.includes('-J jump@bastion:2222'), 'the explicit jump host must become -J')
+  assert.ok(args.includes('ProxyCommand=ssh -W %h:%p'), 'the jump must use an explicit ProxyCommand (#351)')
+  const q = process.platform === 'win32' ? '"' : "'"
+  assert.ok(args.includes(`${q}-p${q} ${q}2222${q}`), 'the bastion port must reach the inner ssh')
+  assert.ok(args.includes(`${q}-l${q} ${q}jump${q}`), 'the bastion user must reach the inner ssh')
+  assert.ok(args.includes('jump@bastion'), 'the bastion destination must reach the inner ssh')
 
   assert.deepEqual(hostKeyArgs({ hostKeyMode: 'verify' }), ['-o', 'StrictHostKeyChecking=yes'])
   assert.deepEqual(hostKeyArgs({ hostKeyMode: 'off' }), ['-o', 'StrictHostKeyChecking=no'])
@@ -206,18 +210,26 @@ test('#51: the promptisified sftp surface is shared, so both backends behave ali
 })
 
 test('#51: readPartial never downloads the whole file', async () => {
-  let readArgs = null
+  const readCalls = []
   const fake = new EventEmitter()
   fake.open = (p, flags, cb) => cb(null, 'handle')
   fake.read = (h, buf, off, len, pos, cb) => {
-    readArgs = { h, len, pos }
-    buf.fill(65, 0, Math.min(len, 8))
-    cb(null, 8, buf)
+    readCalls.push({ h, len, pos })
+    if (readCalls.length === 1) {
+      const n = Math.min(len, 8)
+      buf.fill(65, off, off + n)
+      cb(null, n, buf)
+      return
+    }
+    cb(null, 0, buf)
   }
   fake.close = (h, cb) => cb && cb()
   const surface = buildSftpSurface(fake, { commandTimeoutMs: 1000 })
   const out = await surface.readPartial('/big', 4096, 64)
-  assert.deepEqual(readArgs, { h: 'handle', len: 64, pos: 4096 }, 'the read must be bounded to the requested range')
+  assert.deepEqual(readCalls[0], { h: 'handle', len: 64, pos: 4096 }, 'the read must be bounded to the requested range')
+  for (const call of readCalls) {
+    assert.ok(call.pos >= 4096 && call.pos + call.len <= 4096 + 64, 'every short-read continuation must stay inside the requested range')
+  }
   assert.equal(out.length, 8)
   assert.equal(out.toString(), 'AAAAAAAA')
 })

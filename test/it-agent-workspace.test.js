@@ -13,7 +13,7 @@ import { DEFAULT_CONFIG } from './harness/plugin-host.js'
 import { broken, fixed, createBuildAdapter, reply } from './harness/agent-build-model.js'
 
 const modules = process.env.IT_DSH_MODULES
-const skip = modules ? false : 'set IT_DSH_MODULES to a full DSH 0.2.x node_modules directory (scripted model; real agent/SSH/compiler)'
+const skip = modules ? false : 'set IT_DSH_MODULES to a full DSH node_modules directory (scripted model; real agent/SSH/compiler)'
 
 
 async function setup(t, AdapterFactory) {
@@ -35,9 +35,17 @@ async function setup(t, AdapterFactory) {
   const require = createRequire(path.join(path.resolve(modules), '__agent_test__.cjs'))
   const load = (name) => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href)
   let nativeExecutor
-  try { nativeExecutor = await load('dsh-tool-executor-native') } catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND') throw error
+  for (const name of ['dsh-tool-executor-native', 'dsh-tool-registry-native']) {
+    try { nativeExecutor = await load(name); break } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error
+    }
   }
+  const sessionDefinitions = await load('dsh-session')
+  // alpha.4 split the Session definitions (a library with no default plugin)
+  // from the live store and its data service. Older hosts keep the combined
+  // default export. Select the actual host entry points instead of mounting an
+  // undefined legacy default.
+  const splitSession = typeof sessionDefinitions.default !== 'function' && !sessionDefinitions.default?.apply
   const { Context } = await load('cordis')
   const root = new Context()
   root.provide('loader', {})
@@ -48,9 +56,14 @@ async function setup(t, AdapterFactory) {
     else process.env.DSH_HOME = previousHome
     fs.rmSync(home, { recursive: true, force: true })
   })
-  for (const name of ['dsh-system-prompt', 'dsh-tools', 'dsh-session', 'dsh-session-projection', 'dsh-agent', 'dsh-llm', 'dsh-agent-loop']) {
+  const core = splitSession
+    ? ['dsh-system-prompt', 'dsh-tools', 'dsh-session-data-persisted', 'dsh-session-store', 'dsh-session-projection', 'dsh-agent', 'dsh-llm', 'dsh-agent-loop']
+    : ['dsh-system-prompt', 'dsh-tools', 'dsh-session', 'dsh-session-projection', 'dsh-agent', 'dsh-llm', 'dsh-agent-loop']
+  // The agent-loop plugin rejects declarative agents starting with 0.3.
+  const legacyAgents = /^0\.[12]\./.test(require('@deepseek-ai/dsh-agent-loop/package.json').version)
+  for (const name of core) {
     const mod = await load(name)
-    await root.plugin(mod.default, name === 'dsh-tools' && !nativeExecutor ? { mode: 'native' } : name === 'dsh-agent-loop' ? { agents: [] } : undefined)
+    await root.plugin(mod.default, name === 'dsh-tools' && !nativeExecutor ? { mode: 'native' } : name === 'dsh-agent-loop' && legacyAgents ? { agents: [] } : undefined)
   }
   if (nativeExecutor) await root.plugin(nativeExecutor)
   const remote = await import('../lib/index.js?agentBuild=' + Math.random())

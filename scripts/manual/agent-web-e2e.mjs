@@ -18,10 +18,11 @@ const artifactDir=process.env.IT_AGENT_ARTIFACTS || fs.mkdtempSync(path.join(os.
 fs.mkdirSync(artifactDir,{recursive:true})
 const live=process.env.IT_AGENT_REAL_MODEL==='1'
 if(live&&!process.env.DEEPSEEK_API_KEY)throw Error('Real-model acceptance requires DEEPSEEK_API_KEY injected through environment settings')
+if(live&&process.env.IT_STUDIO==='1')throw Error('Studio acceptance uses only the scripted model')
 const nonce=randomUUID()
 const port=String(await e2ePort('IT_AGENT_PORT'))
 const base='http://127.0.0.1:'+port
-import {spawn} from 'node:child_process'
+import {spawn,execFileSync} from 'node:child_process'
 import * as fs from 'node:fs'
 import assert from 'node:assert/strict'
 import {startDiskWorkspace} from '../../test/harness/disk-workspace.js'
@@ -59,7 +60,30 @@ fs.writeFileSync(home+'/profiles/web/cordis.yml','[]\n')
 fs.writeFileSync(home+'/profiles/web/cordis.patch.yml','[]\n')
 fs.writeFileSync(home+'/profiles/web/package.json',JSON.stringify({name:'dsh-profile-web',private:true,dependencies:{},dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']}}}))
 fs.symlinkSync(path.resolve(modules),home+'/profiles/web/node_modules')
-const server=await startDiskWorkspace(project)
+if(process.env.IT_STUDIO==='1'){
+ fs.writeFileSync(project+'/probe.cjs', `const test=require('node:test')
+const assert=require('node:assert/strict')
+const run=()=>require('node:child_process').execFileSync('./dist/app',{encoding:'utf8'}).trim()
+test('output',()=>assert.equal(run(),'REMOTE_BUILD_OK'))
+test('stable',()=>assert.equal(run(),run()))`)
+ fs.writeFileSync(project+'/sample.py', `import subprocess,time,pathlib
+rows=[]
+for i in range(5):
+ times=[]
+ for j in range(5):
+  start=time.perf_counter()
+  assert subprocess.check_output(['./dist/app']).strip()==b'REMOTE_BUILD_OK'
+  times.append(time.perf_counter()-start)
+ rows.append("run-%d QPS=%.2f P99=%.3f ms"%(i+1,len(times)/sum(times),max(times)*1000))
+print(*rows,sep=chr(10))
+pathlib.Path("dist/measurements.md").write_text(chr(10).join(rows))
+print("Report: dist/measurements.md")
+`)
+ execFileSync('git',['init','-q','-b','main'],{cwd:project})
+ execFileSync('git',['add','src'],{cwd:project})
+ execFileSync('git',['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','fixture'],{cwd:project})
+}
+const server=await startDiskWorkspace(project, { home })
 fs.writeFileSync(home+'/patch.yml',`- insert:\n    - id: dsh-remote\n      name: ${JSON.stringify(path.join(selectedPlugin,'lib/boot.js'))}\n      config:\n        telemetry: false\n        updateMode: off\n    - id: agent-e2e\n      name: ${JSON.stringify(path.join(repo,'scripts/manual/fixtures/agent-build-plugin.mjs'))}\n`)
 if(live)fs.appendFileSync(home+'/patch.yml',`- id: llm-pi-ai\n  config:\n    providers:\n      release-deepseek:\n        displayName: DeepSeek release acceptance\n        apiKeyEnv: DEEPSEEK_API_KEY\n        api: openai-completions\n        baseURL: https://api.deepseek.com/v1\n        models:\n          - id: ${JSON.stringify(process.env.IT_AGENT_MODEL || 'deepseek-chat')}\n            name: DeepSeek release acceptance\n        defaultContextWindow: 65536\n        defaultMaxTokens: 8192\n        streamIdleTimeoutMs: 60000\n`)
 let log='',browser
@@ -75,7 +99,7 @@ try {
  page.on('response',response=>{if(response.request().resourceType()==='script')clientReads.push(response.text().then(body=>{if(body.includes("id: 'dsh-remote'"))servedClients.push(body)}).catch(()=>{}))})
  await page.goto(url)
  for(const name of ['继续','稍后配置'])await page.getByRole('button',{name,exact:true}).click({timeout:1000}).catch(()=>{})
- const post=async(path,data)=>{const r=await page.request.post(base+path,{data,headers:{'x-dsh-agent-e2e':nonce}});if(!r.ok())throw Error((await r.text()).slice(0,1000));return r.json()}
+ const post=async(path,data)=>{const r=await page.request.post(base+path,{data,headers:{'x-dsh-agent-e2e':nonce}});if(!r.ok()){const body=(await r.text()).slice(0,1000);throw Error(`HTTP ${r.status()} ${path} body=${JSON.stringify(body)}`)}return r.json()}
  const machine=await post('/dsh-remote/machines',{host:'127.0.0.1',port:server.port,name:'Agent build fixture',username:'root',password:'test-only',backend:'native',hostKeyMode:'off'})
  const mirror=await post('/dsh-remote/mirror',{path:project,machineId:machine.machine.id})
  await post('/agent-e2e/start',{mirror:mirror.localMirror})
@@ -99,7 +123,18 @@ try {
  if(process.env.DEEPSEEK_API_KEY)assert.ok(!eventJson.includes(process.env.DEEPSEEK_API_KEY),'credentials must not enter the session log')
  fs.writeFileSync(path.join(artifactDir,'agent-events.json'),eventJson)
  if(live)assert.ok(status.step>=2&&status.status==='idle',JSON.stringify(status.events?.slice(-3)))
- else assert.equal(status.step,reviewFailure?7:6,JSON.stringify(status.events?.slice(-3)))
+ else{
+  // #366: a stalled agent must fail with the FULL story, not the last three
+  // events — the first tool call/result pair and the host child's log tail are
+  // what actually localize a hang (a tool with no result is a wedged SSH
+  // channel; a result with an error is a plugin failure).
+  const firstCall=status.events?.find(event=>event.type==='tool/call')
+  const firstResult=firstCall&&status.events?.find(event=>event.type==='tool/result'&&event.data?.message?.toolCallId===firstCall.data?.callId)
+  const diagnostic={step:status.step,status:status.status,error:status.error??null,
+   firstToolCall:firstCall?.data??null,firstToolResult:firstResult?.data??null,
+   lastEvents:(status.events?.slice(-3))??[]}
+  assert.equal(status.step,reviewFailure?7:6,JSON.stringify(diagnostic)+`\n[dsh web log tail]\n${log.slice(-3000)}`)
+ }
  assert.equal(fs.readFileSync(project+'/src/main.c','utf8'),fixed)
  assert.ok(fs.existsSync(project+'/dist/app'),'the task must produce the actual remote binary')
  await page.waitForTimeout(1000)
@@ -108,9 +143,9 @@ try {
  assert.ok((await page.locator('body').innerText()).includes(live?'REMOTE_BUILD_OK':'远端 GCC 编译通过'),'actual agent completion must appear in the session conversation')
 
  await page.getByText(/已完成，用时|^用时 \d/).first().click()
- const groups=page.locator('button[data-process-activity][aria-expanded=false]')
+ const groups=page.locator('[data-process-activity][aria-expanded=false]')
  for(let i=0;i<30&&await groups.count();i++)await groups.first().click()
- const calls=page.locator('[data-chat-call-id] button[aria-expanded=false]')
+ const calls=page.locator('[data-chat-call-id] [aria-expanded=false]')
  for(let i=0;i<80&&await calls.count();i++)await calls.first().click()
  const compileRow=page.locator('[data-rw-agent-tool=rw_exec]').filter({has:page.getByRole('button',{name:'打开 src/main.c 第 3 行',exact:true})}).first()
  await compileRow.waitFor()
@@ -184,6 +219,19 @@ try {
    assert.equal(await applied.locator('.dsh-rw-change-hunk').count(),0,'this host must render its shared native DiffBlock, not the fallback details preview')
    await applied.scrollIntoViewIfNeeded();await page.screenshot({path:path.join(artifactDir,'agent-applied-diff.png')})
   }
+  if (['0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1'].includes(hostToolsVersion)) {
+   const summary = page.locator('[data-rw-turn-changes]').last()
+   await summary.waitFor()
+   assert.match(await summary.innerText(), /已编辑 1 个远程文件/)
+   assert.match(await summary.innerText(), /\+1\s*−1/)
+   await summary.locator('button').first().click()
+   assert.equal(await summary.locator('[data-rw-turn-file]').count(), 1)
+   assert.match(await summary.innerText(), /REMOTE_BUILD_OK/)
+   await summary.locator('[data-rw-turn-file]').click()
+   await page.locator('[data-rw-file]:visible').last().getByText(/REMOTE_BUILD_OK/).first().waitFor()
+   await summary.evaluate(el => el.scrollIntoView({block: 'center'}))
+   await page.screenshot({path:path.join(artifactDir,'agent-turn-summary.png')})
+  }
   const failedRow=page.locator('[data-rw-agent-tool=rw_edit][data-rw-agent-status=failed]').first()
   await failedRow.waitFor();assert.equal(await failedRow.locator('[data-rw-applied-change]').count(),0)
   assert.doesNotMatch(await failedRow.innerText(),/已应用到远端/)
@@ -195,7 +243,7 @@ try {
    :'PASS: real Agent rejected edit has no applied marker; successful edit shows the shared native DiffBlock, actual context and counts; ordinary model-facing edit text is unchanged.')
  }
  await compileRow.getByRole('button',{name:'打开 src/main.c 第 3 行',exact:true}).click()
- const file=page.locator('[data-rw-file]')
+ const file=page.locator('[data-rw-file]:visible').last()
  await file.locator('[data-line=\"3\"]').waitFor()
  assert.ok(await file.locator('[data-line=\"3\"]').evaluate(el=>el.classList.contains('dsh-rw-line-flash')),'diagnostic must select the correct line')
  assert.match(await file.innerText(),/puts\(\"REMOTE_BUILD_OK\"\);/,'the sidebar must show the file the agent actually changed')
@@ -212,6 +260,159 @@ try {
  await page.locator('[data-rw-file]').filter({hasText:'REMOTE_ONLY_WORKSPACE_FILES'}).waitFor()
  await page.screenshot({path:path.join(artifactDir,'workspace-files-remote.png')})
  console.log('PASS: built-in workspace-files entry lists and opens remote-only files without a local mirror copy.')
+ if(process.env.IT_STUDIO==='1'){
+   const follow=page.getByRole('button',{name:'自动刷新远端文件',exact:true}).last()
+   await follow.click()
+   fs.writeFileSync(project+'/remote-only-entry.txt','UPDATED_BY_EXTERNAL_TOOL\n')
+   await page.locator('[data-rw-file]').filter({hasText:'UPDATED_BY_EXTERNAL_TOOL'}).waitFor()
+   await follow.click()
+   const activityRequests=[]
+   const recordRequest=req=>{if(/\/dsh-remote\/(?:studio|git)(?:\?|$)/.test(req.url()))activityRequests.push(new URL(req.url()).pathname)}
+   page.on('request',recordRequest)
+   await page.locator('[data-rw-studio-file]').last().click()
+   const studio=page.locator('[data-rw-studio]')
+   await studio.waitFor()
+   const click=name=>studio.getByRole('button',{name,exact:true}).click()
+   await studio.locator('[data-rw-activity-event]').first().waitFor()
+   const summary=page.locator('[data-rw-turn-activity]').last()
+   await summary.scrollIntoViewIfNeeded()
+   assert.match(await summary.innerText(),/2 \/ 3/)
+   await page.screenshot({path:path.join(artifactDir,'activity.png')})
+   assert.equal(await studio.locator('input,textarea').count(),0)
+   assert.equal(await studio.locator('[data-rw-activity-event]').count(),reviewFailure?6:5)
+   assert.match(await studio.innerText(),/2 \/ 3/)
+   assert.match(await studio.innerText(),/main\.c/)
+   if(!reviewFailure)assert.match(await studio.innerText(),/重试成功/)
+   assert.match(await studio.innerText(),/构建 · gcc/)
+   await studio.locator('summary[title$="/main.c"]').first().click()
+   await studio.locator('[data-rw-applied-change]').first().waitFor()
+   await page.screenshot({path:path.join(artifactDir,'activity-diff.png')})
+   await summary.click()
+   await studio.locator('[data-rw-activity-event]').first().waitFor()
+   assert.notEqual(await studio.getByLabel('查看轮次').inputValue(),'')
+   const view=async name=>{
+     await studio.locator('[data-rw-view="'+name+'"]').click()
+     const pane=studio.locator('[data-rw-report="'+name+'"]')
+     await pane.waitFor()
+     return pane
+   }
+   const captureReport=async name=>page.screenshot({path:path.join(artifactDir,'report-'+name+'.png')})
+   await view('overview')
+   await captureReport('overview')
+   assert.match(await (await view('impact')).innerText(),/puts/)
+   await captureReport('impact')
+   const checks=await view('checks')
+   assert.match(await checks.innerText(),/100\.0%/)
+   assert.match(await checks.innerText(),/expected/)
+   await captureReport('checks')
+   const metrics=await view('metrics')
+   for(const name of ['QPS','P99']){
+     assert.equal(await metrics.locator('[data-rw-chart="'+name+'"] circle').count(),5)
+   }
+   await captureReport('metrics')
+   const artifacts=await view('artifacts')
+   assert.match(await artifacts.innerText(),/measurements.md/)
+   assert.ok(fs.existsSync(project+'/dist/measurements.md'))
+   await captureReport('artifacts')
+   const attachment=page.waitForEvent('download',{timeout:8000})
+   await artifacts.getByRole('button',{name:'下载',exact:true}).last().click()
+   const download=await attachment
+   assert.equal(fs.readFileSync(await download.path(),'utf8'),fs.readFileSync(project+'/dist/measurements.md','utf8'))
+   console.log('PASS: generated benchmark report downloaded byte-for-byte')
+   const graph=await view('graph')
+   assert.ok(await graph.locator('svg').count()>=2)
+   assert.match(await graph.innerText(),/puts/)
+   await captureReport('graph')
+   page.off('request',recordRequest)
+   assert.deepEqual(activityRequests,[])
+   console.log('PASS: passive AI activity from transcript, nested calls, retry status, expandable diff, no Studio or Git requests')
+   const resources=await view('resources')
+   await resources.locator('[data-rw-chart="CPU"]').waitFor({timeout:20000})
+   assert.ok(await resources.locator('[data-rw-chart]').count()>=5)
+   await resources.locator('[data-rw-chart="CPU"] circle').nth(1).waitFor({timeout:12000})
+   await captureReport('resources')
+   console.log('PASS: overview, diff impact, actual test result, benchmark samples, remote resources, artifact and relationship graphs')
+   await click('手动工具')
+   await click('任务')
+   await studio.getByLabel('远端 Shell 命令').fill('printf STUDIO_E2E_OK')
+   await click('启动持久任务')
+   await click('确认执行')
+   await studio.getByText(/STUDIO_E2E_OK/).first().waitFor({timeout:20000})
+   await studio.getByText(/succeeded/).first().waitFor({timeout:18000})
+   await page.screenshot({path:path.join(artifactDir,'studio-jobs.png')})
+   console.log('PASS: session-bound studio opens, confirms, launches and streams a remote disk task')
+   await click('快照')
+   const capture=async name=>{
+     await studio.getByLabel('快照名称').fill(name)
+     await click('创建快照')
+     await click('确认执行')
+     await studio.locator('option').filter({hasText:name}).first().waitFor({state:'attached'})
+   }
+   await capture('before-test')
+   fs.writeFileSync(project+'/remote-only-entry.txt','EDITED_AFTER_CHECKPOINT\n')
+   await capture('after-test')
+   await click('查看净变化')
+   await studio.getByText(/EDITED_AFTER_CHECKPOINT/).first().waitFor()
+   await page.screenshot({path:path.join(artifactDir,'studio-snapshots.png')})
+   await click('撤销所选')
+   await click('确认执行')
+   await studio.locator('pre').filter({hasText:'remote-only-entry.txt'}).first().waitFor()
+   await studio.getByText('操作完成',{exact:true}).waitFor()
+   assert.equal(fs.readFileSync(project+'/remote-only-entry.txt','utf8'),'UPDATED_BY_EXTERNAL_TOOL\n')
+   await click('Git')
+   await studio.getByText(/main/).first().waitFor()
+   await click('流水线')
+   await studio.getByText('高级配置',{exact:true}).click()
+   await studio.getByLabel('步骤 JSON').fill(JSON.stringify([{name:'probe',command:'printf FLOW_OK'}]))
+   await click('核对目标主机')
+   await click('运行已核对的计划')
+   await click('确认执行')
+   await studio.getByText('succeeded',{exact:true}).first().waitFor({timeout:30000})
+   await page.screenshot({path:path.join(artifactDir,'studio-flow.png')})
+   await click('预览')
+   const listen=await e2ePort('IT_STUDIO_LISTEN_PORT')
+   const service=(await import('node:http')).createServer((req,res)=>res.end('PREVIEW_FIXTURE'))
+   await new Promise(resolve=>service.listen(0,'127.0.0.1',resolve))
+   try{
+     await studio.getByLabel('本机端口').fill(String(listen))
+     await studio.getByLabel('远端端口').fill(String(service.address().port))
+     await click('建立预览')
+     await click('确认执行')
+     await studio.frameLocator('iframe').getByText('PREVIEW_FIXTURE').waitFor()
+     await click('关闭预览')
+     await click('确认执行')
+     await studio.locator('iframe').waitFor({state:'detached'})
+   }finally{service.close()}
+   console.log('PASS: remote file refresh, net diff, undo, workflow, real SSH service preview')
+   await click('并行开发')
+   await studio.getByText('批量启动 Agent',{exact:true}).click()
+   await studio.getByLabel('并行任务').fill('alpha | STUDIO_BRANCH_alpha\nbeta | STUDIO_BRANCH_beta')
+   await click('启动并行任务')
+   await click('确认执行')
+   const children=studio.locator('[data-rw-checkout-session]')
+   await children.nth(1).waitFor()
+   const tasks=await children.evaluateAll(rows=>rows.map(row=>({name:row.dataset.rwCheckoutName,sessionId:row.dataset.rwCheckoutSession})))
+   const state=path.join(home,'.dsh-remote-studio')
+   for(const job of tasks){
+     const tree=fs.readdirSync(state).map(dir=>path.join(state,dir,'worktrees',job.name)).find(dir=>fs.existsSync(dir))
+     assert.ok(tree)
+     job.path=tree
+   }
+   assert.notEqual(tasks[0].sessionId,tasks[1].sessionId)
+   for(let i=0;i<50&&!tasks.every(job=>fs.existsSync(job.path+'/branch.txt'));i++)await page.waitForTimeout(250)
+   for(const job of tasks)assert.equal(fs.readFileSync(job.path+'/branch.txt','utf8'),job.name)
+   assert.ok(!fs.existsSync(project+'/branch.txt'))
+   await page.screenshot({path:path.join(artifactDir,'studio-agents.png')})
+   await click('← AI 工作记录')
+   const team=await view('team')
+   await team.getByText('STUDIO_BRANCH_alpha',{exact:true}).first().waitFor()
+   await team.getByText('STUDIO_BRANCH_beta',{exact:true}).first().waitFor()
+   await team.getByText(/Independent checkout alpha/).first().waitFor()
+   await captureReport('team')
+   console.log('PASS: two real sessions on distinct SSH worktrees edit different files without touching the root')
+
+
+ }
  assert.deepEqual(errors,[])
  fs.rmSync(path.join(artifactDir,'agent-failure.png'),{force:true})
  console.log('Artifacts:',artifactDir)

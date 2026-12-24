@@ -57,12 +57,20 @@ const run = spawnSync(
   // Serial + natural exit makes every chain land identically every run; the
   // 40s per-test timeout is still the watchdog against a genuinely hung file.
   ['--import', './test/setup-telemetry-off.mjs', '--import', './test/setup-coverage.mjs', '--test', '--test-timeout=40000', '--test-concurrency=1'],
-  { cwd: repo, env: { ...process.env, NODE_V8_COVERAGE: covDir }, stdio: 'pipe', encoding: 'utf8', timeout: 600000 },
+  // The whole suite's TAP plus V8 diagnostics must fit. The Node default is
+  // only 1 MiB; when it is exceeded spawnSync throws ENOBUFS and no test
+  // summary reaches the log. Also keep run.error/signal visible below — a
+  // null exit status with an empty TAP is otherwise impossible to diagnose.
+  { cwd: repo, env: { ...process.env, NODE_V8_COVERAGE: covDir }, stdio: 'pipe', encoding: 'utf8', timeout: 600000, maxBuffer: 64 * 1024 * 1024 },
 )
 const seconds = ((Date.now() - started) / 1000).toFixed(0)
 if (run.status !== 0) {
-  console.error('the test suite failed — fix it before reading coverage:')
+  console.error(`the test suite failed — fix it before reading coverage (status=${run.status}, signal=${run.signal || 'none'}, error=${run.error?.message || 'none'}):`)
   console.error((run.stdout || '').split('\n').filter((l) => /^✖|^ℹ (tests|pass|fail)/.test(l)).join('\n'))
+  // A loader/syntax/worker failure may not look like a TAP summary at all.
+  if (run.stdout) console.error(String(run.stdout).slice(-16000))
+  if (run.stderr) console.error(String(run.stderr).slice(-16000))
+  if (!run.stdout && !run.stderr) console.error('(no test output was captured)')
   rmSync(covDir, { recursive: true, force: true })
   process.exit(run.status || 1)
 }
@@ -76,11 +84,30 @@ if (run.status !== 0) {
  *  stayed pinned at 44.2%. The union over instances happens at the VERDICT
  *  level below: a line is covered if ANY instance covers it at ITS innermost
  *  level. */
+// Give V8's worker processes a short bounded window to create their final
+// coverage files before enumerating the directory. Retrying JSON.parse alone
+// is not enough when the file has not appeared in readdirSync yet.
+await new Promise((resolve) => setTimeout(resolve, 250))
+
 const sources = new Map()
 for (const name of readdirSync(covDir)) {
   if (!name.endsWith('.json')) continue
+  // A V8 worker can still be flushing its final JSON when the parent starts
+  // reading the directory. Silently skipping that partial file drops the ONLY
+  // well-covered instance of a small module (observed on Node 22 for
+  // lib/open-folder.js), so the union reports 10% even though its tests ran.
+  // Give the writer a short bounded grace period; never hide a persistent
+  // malformed coverage file behind a low coverage percentage.
   let data
-  try { data = JSON.parse(readFileSync(path.join(covDir, name), 'utf8')) } catch { continue }
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      data = JSON.parse(readFileSync(path.join(covDir, name), 'utf8'))
+      break
+    } catch (error) {
+      if (attempt === 5) throw new Error(`invalid V8 coverage JSON: ${name}: ${error.message}`)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
   for (const script of data.result || []) {
     const url = String(script.url || '')
     let file = ''
@@ -225,6 +252,20 @@ if (fileGate !== null) {
   }
   if (breaches.length) {
     console.error(`\n✖ per-file coverage floor breached:\n  ${breaches.join('\n  ')}`)
+    // #220: a rerun-passing run occasionally loses one file's V8 block. Give
+    // that class exactly ONE fresh serial run — a real coverage gap fails both
+    // times, while a dropped block usually recovers. The evidence above stays
+    // in the log either way.
+    if (process.env.COVERAGE_RETRY_ATTEMPT !== '1') {
+      console.error('  retrying the serial coverage run once (COVERAGE_RETRY_ATTEMPT=1)')
+      const retry = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], {
+        cwd: repo,
+        env: { ...process.env, COVERAGE_RETRY_ATTEMPT: '1' },
+        stdio: 'inherit',
+        timeout: 600000,
+      })
+      process.exit(retry.status ?? 1)
+    }
     process.exit(1)
   }
   console.log(`\n✔ per-file coverage floor: every file ≥ its floor (global ${fileGate}%, ${FILE_FLOORS.size} documented exception(s))`)
