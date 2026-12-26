@@ -12,6 +12,7 @@ const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.
 const SETTINGS = 'settings.section'
 const HERO = 'conversation.hero.workspace.directoryFlow'
 const SIDEBAR = 'sidebar.workspaces.directoryFlow'
+const DIALOGS = 'workspace.dialogs.directoryFlow'
 
 // A dependency callback runs only when ALL its requested names exist. Removing
 // a dependency disposes the callback; adding it back creates a fresh lifetime.
@@ -469,6 +470,18 @@ for (const seat of [SIDEBAR, HERO]) {
     assert.equal(host.registrations.get(SETTINGS), settings, 'directory lifecycle leaves settings mounted')
   })
 }
+
+test('workspace.dialogs.directoryFlow (0.4.0-alpha.2 Edit workspace dialog) registers the same DirPicker and disposes cleanly', (t) => {
+  const { plugin } = loadClient()
+  const host = createHost([SETTINGS, DIALOGS])
+  t.after(() => host.ctx.dispose())
+  plugin.apply(host.ctx)
+  assert.deepEqual([...host.registrations.keys()].sort(), [SETTINGS, DIALOGS].sort())
+  assert.equal(host.registrations.get(DIALOGS).meta.priority, -100)
+  assert.equal(typeof host.registrations.get(DIALOGS).render, 'function')
+  host.slotsAvailable.remove(DIALOGS)
+  assert.deepEqual([...host.registrations.keys()], [SETTINGS])
+})
 
 test('optional better-sidebar attaches late and cleans up tabs and subscription on removal', (t) => {
   const { plugin } = loadClient()

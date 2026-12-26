@@ -90,7 +90,7 @@ class CoreService {
   async changes() { return 'core-changes' }
 }
 
-function harness({ service, sftp, binding } = {}) {
+function harness({ service, sftp, binding, poolForMachine } = {}) {
   const effects = []
   const ctx = {
     inject(names, cb) {
@@ -105,10 +105,10 @@ function harness({ service, sftp, binding } = {}) {
   }
   const handle = installWorkspaceFilesRemote(ctx, {
     resolveBinding: (cwd) => (binding === undefined ? (cwd === MIRROR.mirrorDir ? MIRROR : { mirrorDir: null, remotePath: '', machine: null }) : binding(cwd)),
-    poolForMachine: (machine) => {
+    poolForMachine: poolForMachine || ((machine) => {
       assert.equal(machine?.host, MIRROR.machine.host, 'must dial the mirror-recorded machine, never the active one')
       return { sftp: async () => sftp }
-    },
+    }),
   })
   return { handle, effects }
 }
@@ -462,4 +462,109 @@ test('#458: a real Windows report outside the mirror opens through the original 
   t.after(() => handle.dispose())
   const link = '/' + report.replaceAll('\\', '/')
   assert.equal(await service.read({ ...mirrorScope, workspaceRoot: mirrorDir }, link, {}), '# Local report')
+})
+
+// ── DSH 0.4.0-alpha.2: WorkspaceFileScope.roots + location { path, hostId? } ──
+
+const alpha2Scope = {
+  sessionId: 's1',
+  roots: [{ host: { kind: 'local' }, rootDir: MIRROR.mirrorDir }],
+}
+
+test('alpha.2: read/stat/readBytes/list route through roots + location objects onto the remote', async () => {
+  const service = new CoreService()
+  const sftp = fakeSftp({
+    files: {
+      '/srv/proj': { content: '', dir: true },
+      '/srv/proj/src/notes.txt': { content: 'one\ntwo\nthree\n' },
+      '/srv/proj/src/a.png': { content: 'png-bytes' },
+      '/srv/proj/README.md': { content: '# base\n' },
+    },
+    listings: {
+      '/srv/proj': [{ name: 'src', type: 'dir' }, { name: 'README.md', type: 'file', size: 7 }],
+    },
+  })
+  const { handle } = harness({ service, sftp })
+  try {
+    // Local mirror absolute path in location.path maps to the remote file.
+    const page = await service.read(alpha2Scope, { path: 'C:\\mirror\\proj\\src\\notes.txt' }, { offset: 2, limit: 1 }, undefined)
+    assert.equal(page.absolutePath, '/srv/proj/src/notes.txt')
+    assert.equal(page.text, 'two')
+
+    // Remote absolute path also works.
+    assert.equal((await service.stat(alpha2Scope, { path: '/srv/proj/README.md' }, undefined)).absolutePath, '/srv/proj/README.md')
+
+    // Relative readBytes with an absolute local-mirror baseFile resolves against its directory.
+    const bytes = await service.readBytes(alpha2Scope, { path: 'a.png' }, { baseFile: 'C:\\mirror\\proj\\src\\README.md' }, undefined).catch(() => null)
+    // src/README.md does not exist above; create base check with real sibling base file:
+    assert.equal(bytes, null)
+    const okBytes = await service.readBytes(alpha2Scope, { path: 'a.png' }, { baseFile: 'C:\\mirror\\proj\\src\\notes.txt' }, undefined)
+    assert.equal(Buffer.from(okBytes.data).toString(), 'png-bytes')
+
+    const listing = await service.list(alpha2Scope, { path: 'C:\\mirror\\proj' }, undefined)
+    assert.equal(listing.path, '')
+    assert.equal(listing.entries.length, 2)
+    assert.ok(listing.entries.some((e) => e.name === 'README.md'))
+    assert.equal(sftp.calls.some((c) => c[0] === 'readdir' && c[1] === '/srv/proj'), true)
+  } finally { handle.dispose() }
+})
+
+test('alpha.2: search takes (scope, location, request, signal), scopes to location.path, and rejects outside workspace', async () => {
+  const sftp = {
+    async lstat(p) {
+      if (p === '/srv/proj' || p === '/srv/proj/src') return attrsOf({ size: 4096, isFile: () => false, isDirectory: () => true })
+      throw Object.assign(new Error('No such file'), { code: 2 })
+    },
+  }
+  const execCalls = []
+  const service = new CoreService()
+  service.search = async () => ({ matches: [{ path: 'core.txt', type: 'file' }], truncated: false, incomplete: false })
+  const { handle } = harness({
+    service,
+    sftp,
+    poolForMachine: () => ({
+      sftp: async () => sftp,
+      exec: async (script) => {
+        execCalls.push(script)
+        return { code: 0, stdout: 'app.js\nsub/app.test.js\n', stderr: '' }
+      },
+    }),
+  })
+  try {
+    const request = { query: 'app', excludedPaths: [], includeHidden: false, respectGitignore: true }
+    // Root directory location (local mirror path).
+    const rootRes = await service.search(alpha2Scope, { path: MIRROR.mirrorDir }, request, undefined)
+    assert.ok(rootRes.matches.some((m) => m.path === 'app.js'))
+    assert.equal(service.coreCalls?.length ?? 0, 0)
+
+    // Subdirectory location maps to /srv/proj/src and returns paths relative to it.
+    const subRes = await service.search(alpha2Scope, { path: 'C:\\mirror\\proj\\src' }, request, undefined)
+    assert.ok(execCalls.at(-1).includes("cd '/srv/proj/src'") || execCalls.at(-1).includes('cd /srv/proj/src'))
+    assert.ok(subRes.matches.some((m) => m.path === 'app.js'), JSON.stringify(subRes))
+
+    // A location outside the workspace is refused, never searched on the remote.
+    await assert.rejects(
+      service.search(alpha2Scope, { path: 'C:\\other\\dir' }, request, undefined),
+      (e) => e.code === 'workspace-file/outside-workspace',
+    )
+
+    // A non-local hostId belongs to the core implementation.
+    assert.deepEqual(await service.search(alpha2Scope, { hostId: 'exec-1', path: '/srv/proj' }, request, undefined), { matches: [{ path: 'core.txt', type: 'file' }], truncated: false, incomplete: false })
+  } finally { handle.dispose() }
+})
+
+test('alpha.2: non-local location.hostId and non-mirror roots fall through to core; changes keeps sync return', () => {
+  let seen = null
+  const service = new CoreService()
+  service.stat = (...args) => { seen = args; return 'core-stat' }
+  const streamObj = { async *[Symbol.asyncIterator]() { yield { kind: 'ready' } } }
+  service.changes = () => streamObj
+  const { handle } = harness({ service, sftp: fakeSftp() })
+  try {
+    assert.equal(service.stat(alpha2Scope, { hostId: 'exec-1', path: '/srv/proj/a' }, undefined), 'core-stat')
+    assert.equal(seen[1].path, '/srv/proj/a')
+    const localScope = { sessionId: 's2', roots: [{ host: { kind: 'local' }, rootDir: 'C:\\plain\\local' }] }
+    assert.equal(service.stat(localScope, { path: 'C:\\plain\\local\\a' }, undefined), 'core-stat')
+    assert.equal(service.changes(alpha2Scope, { path: 'C:\\mirror\\proj\\src\\notes.txt' }, undefined), streamObj)
+  } finally { handle.dispose() }
 })
