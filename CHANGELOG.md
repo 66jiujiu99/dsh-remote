@@ -2,6 +2,12 @@
 
 All notable changes to **dsh-remote**.
 
+## 2.1.3-fork.3 — 2026-12-28
+
+### Fork 适配 DSH 0.4.0-rc.1
+
+- 在 `engines.dsh`、`dsh.engines.dsh` 与 `@deepseek-ai/dsh-*` peerDependencies 中声明支持 DSH `0.4.0-rc.1`（`0.4.0-rc.1` 移入 `verifiedPrereleases`，`unverifiedVersions` 补入 `0.4.0-rc.2`）。
+- 核对 `0.4.0-rc.1` 实际运行面：Cordis `4.3.0` 满足既有 peer 且仍将 `.` 归一化为 `:`；`workspaceFiles` 保持 `alpha.2` 的 `roots` + `location` 签名；`timer` 迁至 `std:timer` 不影响本插件（仅用 `ctx.effect` 管理原生定时器，不注入 `timer` 也不调用 `ctx.timeout` 等 helper）；Host/Client 服务键、Client slot 与事件名均保持不变。
 ## 2.1.3-fork.2 — 2026-12-26
 
 ### Fork 适配 DSH 0.4.0-alpha.2
