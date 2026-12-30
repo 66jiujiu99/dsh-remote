@@ -8,6 +8,13 @@ All notable changes to **dsh-remote**.
 
 - 在 `engines.dsh`、`dsh.engines.dsh` 与 `@deepseek-ai/dsh-*` peerDependencies 中声明支持 DSH `0.4.0-rc.1`（`0.4.0-rc.1` 移入 `verifiedPrereleases`，`unverifiedVersions` 补入 `0.4.0-rc.2`）。
 - 核对 `0.4.0-rc.1` 实际运行面：Cordis `4.3.0` 满足既有 peer 且仍将 `.` 归一化为 `:`；`workspaceFiles` 保持 `alpha.2` 的 `roots` + `location` 签名；`timer` 迁至 `std:timer` 不影响本插件（仅用 `ctx.effect` 管理原生定时器，不注入 `timer` 也不调用 `ctx.timeout` 等 helper）；Host/Client 服务键、Client slot 与事件名均保持不变。
+
+## 2.1.3-fork.4 — 2026-12-30
+
+### Fork 适配 DSH 0.4.1-alpha.1
+
+- 在 `engines.dsh`、`dsh.engines.dsh` 与 `@deepseek-ai/dsh-*` peerDependencies 中声明支持 DSH `0.4.1-alpha.1`（`0.4.1-alpha.1` 移入 `verifiedPrereleases`，`unverifiedVersions` 补入 `0.4.1-alpha.2`）；`@deepseek-ai/cordis` peer 追加 `~4.3.1-alpha.1`（默认 npm semver 规则下 `^4.0.4` 不匹配预发布版 `4.3.1-alpha.1`）。
+- 核对 `0.4.0-rc.1 → 0.4.1-alpha.1` 升级指南与实时接口：`workspaceFiles` 签名不变；浏览器端 `readBytes` 改返回 `Blob` 只影响浏览器消费侧，本插件 Host 端包装仍返回 `Buffer`（符合协议），客户端自带预览走插件自有 HTTP + SFTP 路由不消费 Remote `Uint8Array`；`writeText`/`writeBytes` 的 `FsWriteOptions` 变更不影响本插件（远端写入走自有 SFTP，不调用宿主 `ctx.fs.writeText/writeBytes`）；Cordis `4.3.1-alpha.1` 的 serial/bail 遇 `false` 终止不影响本插件监听器（`agent/created`、`agent/turn-stopping` 均返回 `undefined`，其余为 waterfall 正常 `next()` 或 `emit`）；`inbox.prepend('next-step', ...)`、`systemPrompt.section`、`agentTools.restrict`、全部 Client slot（含三处 `directoryFlow`）与 `ui-primitives` 导出均保持不变。
 ## 2.1.3-fork.2 — 2026-12-26
 
 ### Fork 适配 DSH 0.4.0-alpha.2
